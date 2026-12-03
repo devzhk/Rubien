@@ -208,6 +208,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ProviderSetupModel.endSignInsForTermination()
         ReaderWindowManager.shared.closeAll()
     }
 

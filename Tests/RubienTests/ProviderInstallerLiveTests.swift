@@ -119,14 +119,19 @@ final class ProviderInstallerLiveTests: XCTestCase {
 
             // Exercise the official login process without retaining authorization output.
             // Authentication is cancelled; this does not validate a completed browser login.
+            // As in the setup model, Rubien holds the login lock and the login gets no copy.
+            // The login instead inherits a separate probe lock: if cancel or timeout left
+            // any login descendant alive, that descendant would still hold the probe.
+            let probeURL = home.appendingPathComponent("login-probe.lock")
             for mode in ["timeout", "cancel"] {
                 var loginLock: ProviderSetupLock? = try XCTUnwrap(store.acquire(provider: provider, action: .login))
-                let descriptor = loginLock!.descriptor
+                var probeLock: ProviderSetupLock? = try XCTUnwrap(ProviderSetupLock(url: probeURL))
+                let probeDescriptor = probeLock!.descriptor
                 let loginEnvironment = environment
                 let login = Task {
                     try await ProviderMaintenanceRunner.run(executable: binary.path, arguments: provider.loginArguments,
                         environment: loginEnvironment, directory: home, timeout: mode == "timeout" ? 5 : 60,
-                        retainOutput: false, inheritedLock: descriptor)
+                        retainOutput: false, inheritedLock: probeDescriptor)
                 }
                 if mode == "cancel" {
                     try await Task.sleep(for: .seconds(3))
@@ -142,9 +147,13 @@ final class ProviderInstallerLiveTests: XCTestCase {
                     XCTAssertEqual(mode, "cancel")
                     print("LIVE \(provider.rawValue): login cancellation completed")
                 }
-                withExtendedLifetime(loginLock) {}
+                withExtendedLifetime((loginLock, probeLock)) {}
                 loginLock = nil
+                probeLock = nil
                 try assertLockReleased(store: store, provider: provider, action: .login)
+                let probe = try ProviderSetupLock(url: probeURL)
+                XCTAssertNotNil(probe, "A \(provider.rawValue) login descendant survived \(mode)")
+                withExtendedLifetime(probe) {}
             }
         }
     }

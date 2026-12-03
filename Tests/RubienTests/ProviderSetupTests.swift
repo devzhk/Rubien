@@ -481,7 +481,7 @@ final class ProviderSetupTests: XCTestCase {
                 XCTAssertFalse(request.retainOutput)
                 XCTAssertEqual(request.executable, "/fake/claude")
                 XCTAssertEqual(request.timeout, 10 * 60)
-                XCTAssertNotNil(request.inheritedLock)
+                XCTAssertNil(request.inheritedLock, "A login left waiting on the browser must not hold the lock after Rubien exits")
                 await calls.record("login")
                 try await Task.sleep(for: .seconds(30))
                 return ProviderCommandResult(exitCode: 0, timedOut: false, output: "", truncated: false)
@@ -499,6 +499,87 @@ final class ProviderSetupTests: XCTestCase {
         XCTAssertEqual(executed, ["login"])
         XCTAssertEqual(store.read(provider: .claude, action: .login)?.detail, "Sign-in cancelled.")
         XCTAssertTrue(model.diagnostics.isEmpty)
+    }
+
+    @MainActor
+    func testQuittingEndsASignInBeforeRubienExits() async throws {
+        let started = SetupCallRecorder()
+        let stopped = LockedBox(false)
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("state"))
+        func makeModel() -> ProviderSetupModel {
+            ProviderSetupModel(provider: .claude, store: store, home: directory,
+                run: { _ in
+                    // Like the real runner, which kills the login's process group in its handler.
+                    try await withTaskCancellationHandler {
+                        await started.record("login")
+                        try await Task.sleep(for: .seconds(30))
+                        return ProviderCommandResult(exitCode: 0, timedOut: false, output: "", truncated: false)
+                    } onCancel: { stopped.set(true) }
+                }, discover: { _, _ in .init(state: .found, path: "/fake/claude", hint: .unknown, detail: nil) },
+                probe: { _, _ in .installedButUnauthenticated(version: "1.0.0", path: "/fake/claude", reason: "Sign in") })
+        }
+        let model = makeModel()
+        await model.refresh()
+        model.endSignInForTermination()
+        XCTAssertNil(store.read(provider: .claude, action: .login), "Quitting with no sign-in records nothing")
+
+        model.signIn()
+        for _ in 0..<100 {
+            if !(await started.all()).isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.activity, .signingIn)
+        model.endSignInForTermination()
+        // The app exits as soon as termination returns, so the login must be stopped
+        // and its record finished during the call, not on a later turn of the run loop.
+        XCTAssertTrue(stopped.get())
+        let ended = try XCTUnwrap(store.read(provider: .claude, action: .login))
+        XCTAssertTrue(ended.finished)
+        XCTAssertFalse(ended.succeeded)
+        XCTAssertEqual(ended.detail, ProviderSetupModel.signInEndedByQuit)
+
+        // If the task does get to finish, it keeps the quit wording.
+        try await waitUntilIdle(model)
+        XCTAssertEqual(store.read(provider: .claude, action: .login)?.detail, ProviderSetupModel.signInEndedByQuit)
+        // The next launch sees a finished sign-in, not an interrupted setup.
+        let relaunched = makeModel()
+        await relaunched.refresh()
+        XCTAssertNil(relaunched.message)
+        XCTAssertTrue(relaunched.canSignIn)
+    }
+
+    @MainActor
+    func testQuittingDoesNotCancelAnInstall() async throws {
+        let started = SetupCallRecorder()
+        let stopped = LockedBox(false)
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("state"))
+        let model = ProviderSetupModel(provider: .claude, store: store, home: directory,
+            run: { request in
+                try await withTaskCancellationHandler {
+                    await started.record(request.executable)
+                    try await Task.sleep(for: .seconds(30))
+                    return ProviderCommandResult(exitCode: 22, timedOut: false, output: "", truncated: false)
+                } onCancel: { stopped.set(true) }
+            }, discover: { _, _ in .init(state: .missing, path: nil, hint: .unknown, detail: nil) },
+            probe: { _, _ in .notFound(reason: "absent") })
+        await model.refresh()
+        model.install()
+        for _ in 0..<100 {
+            if !(await started.all()).isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.activity, .downloading)
+        model.endSignInForTermination()
+        XCTAssertFalse(stopped.get(), "Quitting ends only a sign-in")
+        XCTAssertEqual(model.activity, .downloading)
+        XCTAssertEqual(store.read(provider: .claude)?.finished, false)
+        XCTAssertNil(store.read(provider: .claude, action: .login))
+
+        model.cancel()
+        try await waitUntilIdle(model)
+        XCTAssertTrue(stopped.get())
+        let executed = await started.all()
+        XCTAssertEqual(executed, ["/usr/bin/curl"])
     }
 
     func testClaudeAvailabilityReprobesWhenExecutableChanges() async throws {

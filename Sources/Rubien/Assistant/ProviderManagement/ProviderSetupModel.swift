@@ -39,6 +39,8 @@ final class ProviderSetupModel: ObservableObject {
     private let discover: @Sendable (AgentProviderKind, String?) async -> ProviderInstallation
     private let probe: @MainActor (AgentProviderKind, String?) async -> AgentAvailability
     private var task: Task<Void, Never>?
+    /// The written, still-open login record, so quitting can finish it synchronously.
+    private var pendingSignIn: ProviderSetupRecord?
     private var generation = UUID()
     private let now: @Sendable () -> Date
     private var lastCheckAt: Date?
@@ -134,6 +136,32 @@ final class ProviderSetupModel: ObservableObject {
     }
 
     func cancel() { if canCancel { task?.cancel() } }
+
+    static let signInEndedByQuit = "Sign-in cancelled when Rubien quit."
+
+    /// Quitting ends a sign-in in progress: its result can no longer reach this app,
+    /// and the login would keep waiting on the browser after Rubien is gone. The
+    /// runner kills the login's process group during the cancel call itself. The
+    /// app exits before the sign-in task resumes, so finish its record here too;
+    /// otherwise the next launch reports it as an interrupted setup.
+    func endSignInForTermination() {
+        guard activity == .signingIn else { return }
+        task?.cancel()
+        guard var record = pendingSignIn, !record.finished else { return }
+        record.finished = true
+        record.stage = "Finished"
+        record.detail = Self.signInEndedByQuit
+        record.updatedAt = Date()
+        try? store.write(record)
+        pendingSignIn = record
+    }
+
+    /// Quit-time cleanup for sign-in only; installs are left alone. The other quit-time
+    /// provider cleanup is `ProviderUpdateTermination`, which holds termination while
+    /// updates finish. They stay separate: a sign-in can simply be ended.
+    static func endSignInsForTermination() {
+        for model in [claude, codex] { model.endSignInForTermination() }
+    }
 
     func install() {
         guard canInstall else { return }
@@ -265,12 +293,16 @@ final class ProviderSetupModel: ObservableObject {
                 defer { withExtendedLifetime(lock) {} }
                 do {
                     try store.write(record)
+                    pendingSignIn = record
                     var loginEnvironment = environment(provider)
                     loginEnvironment["PATH"] = (path as NSString).deletingLastPathComponent + ":" + (loginEnvironment["PATH"] ?? "")
                     let env = loginEnvironment
+                    // Unlike an installer, the login gets no copy of the lock. It waits on the
+                    // browser with no end of its own, so a copy would outlive Rubien and block
+                    // sign-in everywhere. Rubien's own descriptor closes even if it crashes.
                     let execute: @Sendable () async throws -> ProviderCommandResult = { [run, provider, home] in
                         try await run(.init(executable: path, arguments: provider.loginArguments, environment: env,
-                            directory: home, timeout: 10 * 60, retainOutput: false, inheritedLock: lock.descriptor))
+                            directory: home, timeout: 10 * 60, retainOutput: false))
                     }
                     let result: ProviderCommandResult
                     if provider == .codex {
@@ -288,11 +320,17 @@ final class ProviderSetupModel: ObservableObject {
                     record.detail = error is CancellationError ? "Sign-in cancelled." : error.localizedDescription
                     message = record.detail
                 }
-                record.finished = true
-                record.stage = "Finished"
-                record.updatedAt = Date()
-                try store.write(record)
+                if let ended = pendingSignIn, ended.finished {
+                    // Quitting already finished the record; keep its wording.
+                    message = ended.detail
+                } else {
+                    record.finished = true
+                    record.stage = "Finished"
+                    record.updatedAt = Date()
+                    try store.write(record)
+                }
             } catch { message = error is CancellationError ? "Sign-in cancelled." : error.localizedDescription }
+            pendingSignIn = nil
             task = nil
             activity = nil
             await refresh(notice: message)
