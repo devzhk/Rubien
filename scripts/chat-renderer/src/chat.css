@@ -25,6 +25,7 @@
   --chat-status-completed: #1f9d55;
   --chat-status-denied: #d1453b;
   --chat-scroll-thumb: rgba(29, 29, 31, 0.16);
+  --chat-table-shadow: rgba(0, 0, 0, 0.12);
 
   --chat-radius: 12px;
   --chat-gap: 12px;
@@ -58,6 +59,7 @@
     --chat-status-completed: #3ad07f;
     --chat-status-denied: #ff6b60;
     --chat-scroll-thumb: rgba(242, 242, 245, 0.18);
+    --chat-table-shadow: rgba(0, 0, 0, 0.45);
   }
 }
 
@@ -84,6 +86,7 @@
   --chat-status-completed: #3ad07f;
   --chat-status-denied: #ff6b60;
   --chat-scroll-thumb: rgba(242, 242, 245, 0.18);
+  --chat-table-shadow: rgba(0, 0, 0, 0.45);
 }
 
 html,
@@ -197,16 +200,94 @@ body {
   cursor: pointer;
 }
 
+/* --- Tables --- */
+
+/* A table gets the whole row: it would otherwise scroll inside a narrower
+   bubble while the space beside it sits empty. */
+.chat-bubble:has(.chat-table-scroll) {
+  max-width: 100%;
+}
+
+/* chat.js wraps each table. A table wider than the bubble scrolls sideways here
+   instead of squeezing its columns. */
+.chat-table-scroll {
+  --chat-table-cover: var(--chat-assistant-bg);
+  display: flex;
+  overflow-x: auto;
+  /* Keeps the table's z-index inside the wrapper. */
+  isolation: isolate;
+  margin: 0 0 0.55em;
+  scrollbar-width: thin;
+}
+.chat-msg-user .chat-table-scroll {
+  --chat-table-cover: var(--chat-user-bg);
+}
+/* Edge shadows mark a side with more columns. They stick to the visible edges,
+   under the table, whose ends are painted in the bubble's color, so a shadow
+   shows only when that end of the table is scrolled out of view. They are drawn
+   inside the scroll area because WebKit leaves a strip for the scrollbar under
+   it, and anything painted as the wrapper's background shows there. */
+.chat-table-scroll::before,
+.chat-table-scroll::after {
+  content: '';
+  position: sticky;
+  flex: none;
+  width: 12px;
+  pointer-events: none;
+}
+.chat-table-scroll::before {
+  left: 0;
+  margin-right: -12px;
+  background: linear-gradient(to right, var(--chat-table-shadow), transparent);
+}
+.chat-table-scroll::after {
+  right: 0;
+  margin-left: -12px;
+  background: linear-gradient(to left, var(--chat-table-shadow), transparent);
+}
+.chat-table-scroll > table {
+  position: relative;
+  z-index: 1;
+  background:
+    linear-gradient(to right, var(--chat-table-cover) 40%, transparent) left center / 32px 100% no-repeat,
+    linear-gradient(to left, var(--chat-table-cover) 40%, transparent) right center / 32px 100% no-repeat;
+}
+
 .chat-bubble table {
   border-collapse: collapse;
-  display: block;
-  overflow-x: auto;
-  max-width: 100%;
+  /* The bubble lets words break anywhere, which lets table layout squeeze a
+     column down to a letter or two. Keep words whole; the wrapper scrolls. */
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .chat-bubble th,
 .chat-bubble td {
   border: 1px solid var(--chat-border);
   padding: 4px 8px;
+  vertical-align: top;
+}
+.chat-bubble th:not([align]) {
+  text-align: left;
+}
+/* chat.js marks each cell by its text length (wide characters count double).
+   Short text stays on one line; longer text gets a minimum width so it wraps a
+   few words to a line rather than one. */
+.chat-bubble [data-chat-text="short"] {
+  white-space: nowrap;
+}
+.chat-bubble [data-chat-text="medium"] {
+  min-width: 4em;
+}
+.chat-bubble [data-chat-text="long"] {
+  min-width: 8em;
+}
+.chat-bubble [data-chat-text="longer"] {
+  min-width: 12em;
+}
+/* A long URL or path would otherwise set its column's width; break it within
+   the cell's minimum width instead. */
+.chat-bubble [data-chat-text]:not([data-chat-text="short"]) :is(a, code) {
+  overflow-wrap: anywhere;
 }
 
 .chat-bubble img {

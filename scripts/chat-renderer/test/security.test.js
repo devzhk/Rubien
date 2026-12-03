@@ -13,7 +13,7 @@ import { test, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 
-import { renderMarkdown, useDOMWindow } from '../src/render.js'
+import { renderMarkdown, sanitizeHTML, useDOMWindow } from '../src/render.js'
 
 // Bind DOMPurify to a jsdom window before any render.
 before(() => {
@@ -269,4 +269,34 @@ test('markdown formatting still works (emphasis, headings, lists)', () => {
   assert.ok(body.querySelector('em'), 'emphasis rendered')
   assert.ok(body.querySelector('strong'), 'strong rendered')
   assert.equal(body.querySelectorAll('li').length, 2, 'list items rendered')
+})
+
+test('markdown table alignment survives sanitizing', () => {
+  const out = renderMarkdown('| a | b | c |\n|:--|:-:|--:|\n| 1 | 2 | 3 |')
+  assertNoExecutableSurface(out, 'aligned-table')
+  const aligned = [...parse(out).querySelectorAll('[align]')].map((el) => `${el.nodeName}:${el.getAttribute('align')}`)
+  assert.deepEqual(aligned, ['TH:left', 'TH:center', 'TH:right', 'TD:left', 'TD:center', 'TD:right'])
+})
+
+// marked escapes raw HTML before DOMPurify sees it, so the align filter is only
+// reachable (and only testable) through the sanitizer directly.
+test('sanitizer keeps align only as left/center/right on th/td', () => {
+  const out = sanitizeHTML([
+    '<p align="center">p</p>',
+    '<table><thead><tr><th align="left">h</th></tr></thead><tbody><tr>',
+    '<td align="javascript:alert(1)">js</td>',
+    '<td align="CENTER">upper</td>',
+    '<td align="right" onclick="alert(1)">right</td>',
+    '</tr></tbody></table>',
+  ].join(''))
+  assertNoExecutableSurface(out, 'align-filter')
+  const body = parse(out)
+  const align = (text) => [...body.querySelectorAll('p, th, td')]
+    .find((el) => el.textContent === text).getAttribute('align')
+  assert.equal(align('p'), null, 'not on other elements')
+  assert.equal(align('js'), null, 'not an arbitrary value')
+  assert.equal(align('upper'), null, 'only the lowercase keywords marked emits')
+  assert.equal(align('h'), 'left')
+  assert.equal(align('right'), 'right')
+  assert.equal(body.querySelector('[onclick]'), null)
 })

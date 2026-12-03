@@ -22,6 +22,7 @@ struct AssistantRendererHarnessView: View {
                     Button("Tool chips") { runToolChips() }
                     Button("Notices") { runNotices() }
                     Button("Hostile input") { runHostile() }
+                    Button("Tables") { runTables() }
                     Divider().frame(height: 18)
                     Button(theme == .light ? "Dark" : "Light") { toggleTheme() }
                     Button("Reset") { runReset() }
@@ -96,6 +97,16 @@ struct AssistantRendererHarnessView: View {
         controller.commitAssistantMessage(Self.hostileAnswer)
     }
 
+    /// 6. Tables: a wide table scrolls sideways with a shadow on the edge that has
+    ///    more columns. Short cells stay on one line, longer cells keep a readable
+    ///    width (CJK text counts double), long links and paths wrap inside their
+    ///    cell, and `--:` / `:-:` columns align. One table sits in a user bubble,
+    ///    which has its own color.
+    private func runTables() {
+        streamTask?.cancel()
+        controller.loadTranscript(Self.tablesTranscript)
+    }
+
     // MARK: - Canned content
 
     private static let restoreTranscript: [ChatRenderMessage] = [
@@ -152,6 +163,87 @@ struct AssistantRendererHarnessView: View {
             body: "Let me now compute the gradient of the loss with respect to the query projection —",
             turnStatus: .interrupted,
             seq: 5
+        ),
+    ]
+
+    private static let tablesTranscript: [ChatRenderMessage] = [
+        ChatRenderMessage(role: .user, body: "Compare FNO, DeepONet and PINNs in a table.", seq: 0),
+        ChatRenderMessage(
+            role: .assistant,
+            body: """
+            Here is a comparison:
+
+            | Method | Key idea | Strengths | Limitations |
+            |---|---|---|---|
+            | FNO | Learns the solution operator with global convolutions in Fourier space | Resolution-invariant; fast inference | Needs regular grids; struggles with sharp features |
+            | DeepONet | A branch net encodes the input function and a trunk net encodes the query point, so one model serves many geometries | Flexible geometry; strong approximation theory | Data hungry; limited extrapolation |
+            | PINN | Penalizes PDE residuals in the loss | No labeled data; mesh-free | Slow training; stiff problems are hard |
+
+            All three trade accuracy for speed differently.
+            """,
+            seq: 1
+        ),
+        ChatRenderMessage(
+            role: .assistant,
+            body: """
+            Benchmark results, numbers right-aligned and marks centered:
+
+            | Model | Params | Rel. error (%) | Mesh-free |
+            |---|--:|--:|:-:|
+            | FNO | 0.5M | 1.2 | ✗ |
+            | U-Net | 7.8M | 2.9 | ✗ |
+            | `PINN-MLP` | 0.1M | 4.6 | ✓ |
+            """,
+            seq: 2
+        ),
+        ChatRenderMessage(
+            role: .user,
+            body: """
+            Use these settings:
+
+            | Key | Value |
+            |---|---|
+            | Size | 14 pt |
+            | Range | 12–20 pt |
+            | Note | Wide tables in my own messages scroll too, over the user bubble color |
+            """,
+            seq: 3
+        ),
+        ChatRenderMessage(
+            role: .assistant,
+            body: """
+            Many short columns scroll instead of shrinking:
+
+            | Year | Venue | Model | Data | Loss | Optimizer | Epochs | Batch | GPU | Seed |
+            |---|---|---|---|---|---|---|---|---|---|
+            | 2021 | ICLR | FNO | Navier–Stokes | L2 | Adam | 500 | 20 | A100 | 0 |
+            | 2023 | NeurIPS | GNOT | Darcy flow | H1 | AdamW | 300 | 8 | H100 | 42 |
+            """,
+            seq: 4
+        ),
+        ChatRenderMessage(
+            role: .assistant,
+            body: """
+            CJK columns keep a readable width and scroll:
+
+            | 方法 | 核心思想 | 优点 | 局限 | 数据 | 备注 |
+            |---|---|---|---|---|---|
+            | FNO | 在傅里叶空间中用全局卷积学习解算子 | 分辨率无关，推理很快 | 需要规则网格，难处理尖锐特征 | 纳维–斯托克斯方程 | 二〇二一年提出 |
+            | PINN | 在损失函数中惩罚偏微分方程残差 | 无需标注数据 | 训练慢，刚性问题困难 | 无 | 网格无关 |
+            """,
+            seq: 5
+        ),
+        ChatRenderMessage(
+            role: .assistant,
+            body: """
+            Long links and paths wrap inside their cell:
+
+            | Paper | Source | Notes |
+            |---|---|---|
+            | FNO | https://arxiv.org/abs/2010.08895/very/long/path/that/keeps/going/on_and_on_without_spaces | ok |
+            | File | `Sources/Rubien/Assistant/AssistantRendererHarness.swift` | edited |
+            """,
+            seq: 6
         ),
     ]
 

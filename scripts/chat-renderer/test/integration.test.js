@@ -639,6 +639,66 @@ test('stick-to-bottom: a reply scrolled away from mid-stream still pills exactly
   assert.equal(pill().textContent, '1 new message', 'streaming growth is not re-counted per delta')
 })
 
+test('tables scroll sideways in a wrapper and mark cells by text length', async () => {
+  const { R, T, doc } = await boot()
+  const longer = 'A cell that runs on for a while, '.repeat(3).trim()
+  const md = [
+    '| Option | Pros | Cons | 方法 |',
+    '|---|:---:|---|---|',
+    '| Wrapper | Keeps table semantics for VoiceOver | Needs a DOM pass | 在傅里叶空间中学习解算子 |',
+    `| CSS only | No JS | ${longer} | 全局卷积 |`,
+    '| Darcy flow | C0 header | Thirteen chars | 偏微分方程残差 |',
+  ].join('\n')
+  const lastBubble = () => [...T().querySelectorAll('.chat-msg-assistant .chat-bubble')].pop()
+  const marks = () => [...lastBubble().querySelectorAll('th, td')]
+    .map((cell) => `${cell.textContent.trim()}=${cell.dataset.chatText}`)
+
+  R.beginAssistantMessage()
+  R.appendDelta(md)
+  await tick(120)
+  assert.ok(lastBubble().querySelector('.chat-table-scroll > table'), 'wrapped while streaming')
+  const streamedMarks = marks()
+
+  R.commitAssistantMessage(md)
+  await tick()
+  const bubble = lastBubble()
+  assert.equal(bubble.querySelectorAll('.chat-table-scroll').length, 1)
+  assert.equal(bubble.querySelectorAll('.chat-table-scroll > table').length, 1)
+  assert.deepEqual(marks(), streamedMarks, 'columns do not change width when the reply commits')
+  const mark = (text) => [...bubble.querySelectorAll('th, td')]
+    .find((cell) => cell.textContent.trim() === text).dataset.chatText
+  assert.equal(mark('Darcy flow'), 'short', 'a few words stay on one line')
+  assert.equal(mark('C0 header'), 'short')
+  assert.equal(mark('Thirteen chars'), 'medium')
+  assert.equal(mark('Needs a DOM pass'), 'medium')
+  assert.equal(mark('Keeps table semantics for VoiceOver'), 'long')
+  assert.equal(mark(longer), 'longer')
+  // Wide characters count double, so these CJK cells are a tier up from their
+  // character count.
+  assert.equal(mark('全局卷积'), 'short', '4 wide characters measure 8')
+  assert.equal(mark('偏微分方程残差'), 'medium', '7 wide characters measure 14')
+  assert.equal(mark('在傅里叶空间中学习解算子'), 'medium', '12 wide characters measure 24')
+  assert.equal(bubble.querySelector('th[align]').textContent, 'Pros', 'explicit alignment survives sanitizing')
+
+  const css = [...doc.querySelectorAll('style')].map((style) => style.textContent).join('\n')
+  assert.match(css, /\.chat-bubble table\{[^}]*overflow-wrap:normal[^}]*word-break:normal/)
+  assert.match(css, /\.chat-table-scroll\{[^}]*overflow-x:auto/)
+  assert.match(css, /\.chat-table-scroll\{[^}]*isolation:isolate/)
+  assert.match(css, /\[data-chat-text=short\]\{white-space:nowrap\}/)
+})
+
+test('wide characters, astral CJK and fullwidth forms included, count double', async () => {
+  const { R, T } = await boot()
+  // 14 BMP Han characters and one astral (CJK Extension B) measure 30: long.
+  // Missing the astral one would measure 29, and UTF-16 length is 16: medium.
+  const han = '在傅里叶空间中用全局卷积学习𠀀'
+  R.commitAssistantMessage(`| A |\n|---|\n| ${han} |\n| ｆｕｌｌｗｉｄｔｈ |`)
+  await tick()
+  const cells = [...T().querySelectorAll('td')]
+  assert.equal(cells[0].dataset.chatText, 'long')
+  assert.equal(cells[1].dataset.chatText, 'medium', '9 fullwidth letters measure 18')
+})
+
 test('a resize keeps a scrolled-up reader on the same text; a following reader stays pinned', async () => {
   const { window, R, T } = await boot()
   R.loadTranscript(Array.from({ length: 10 }, (_, seq) => ({ role: 'assistant', body: `message ${seq}`, seq })))

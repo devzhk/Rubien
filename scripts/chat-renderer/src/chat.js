@@ -280,6 +280,48 @@ function enhanceCodeBlocks(container) {
   })
 }
 
+// Table cell widths, by the cell's text length (see the [data-chat-text] rules in
+// chat.css). A cell up to SHORT stays on one line; longer text gets a minimum
+// width so it wraps a few words to a line rather than one.
+const TABLE_CELL_SHORT = 12
+const TABLE_CELL_LONG = 30
+const TABLE_CELL_LONGER = 90
+// Wide characters (CJK, kana, Hangul, fullwidth forms) take about two columns
+// and can break between any two of them, so they count double.
+const WIDE_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\uFF01-\uFF60\uFFE0-\uFFE6]/u
+
+function tableCellWidth(text) {
+  let length = 0
+  for (const char of text) length += WIDE_CHAR.test(char) ? 2 : 1
+  return length
+}
+
+function tableCellClass(text) {
+  const length = tableCellWidth(text.trim())
+  if (length >= TABLE_CELL_LONGER) return 'longer'
+  if (length >= TABLE_CELL_LONG) return 'long'
+  if (length > TABLE_CELL_SHORT) return 'medium'
+  return 'short'
+}
+
+// Wrap each <table> in a sideways scroller (chat.css) and mark every cell with
+// its text length class. The <table> itself stays a table, for VoiceOver.
+// Idempotent and cheap, so it runs on streaming frames too: a table must not
+// squeeze its columns while it streams and then jump when the reply commits.
+function enhanceTables(container) {
+  container.querySelectorAll('table').forEach((table) => {
+    if (!table.parentElement?.classList.contains('chat-table-scroll')) {
+      const wrap = document.createElement('div')
+      wrap.className = 'chat-table-scroll'
+      table.parentNode.insertBefore(wrap, table)
+      wrap.appendChild(table)
+    }
+    table.querySelectorAll('th, td').forEach((cell) => {
+      cell.dataset.chatText = tableCellClass(cell.textContent)
+    })
+  })
+}
+
 function scrollToBottom() {
   if (!transcript) return
   transcript.scrollTop = transcript.scrollHeight
@@ -384,10 +426,12 @@ function onViewportResize() {
 // --- Rendering ----------------------------------------------------------------
 
 // Full render of trusted-markdown-source into a body element: sanitize, wire
-// code blocks. `runKaTeX` gates math typesetting (user/assistant only).
+// code blocks and tables. `runKaTeX` gates math typesetting (user/assistant only).
+// Tables are measured before KaTeX adds its markup to their cells.
 function renderFull(bodyEl, markdown, runKaTeX) {
   bodyEl.innerHTML = renderMarkdown(markdown) // sanitized string only
   enhanceCodeBlocks(bodyEl)
+  enhanceTables(bodyEl)
   if (runKaTeX) typeset(bodyEl)
 }
 
@@ -640,6 +684,7 @@ function scheduleStreamRender() {
     rafHandle = null
     if (streaming) {
       streaming.body.innerHTML = renderMarkdown(streamingRaw)
+      enhanceTables(streaming.body)
       followStreaming() // grow the open bubble; pill once if scrolled up
     }
   })

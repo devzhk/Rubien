@@ -14,7 +14,8 @@
 //      `data:`, `mailto:` (and any other scheme) links can never be clickable.
 //
 // Never assign the output of `marked` directly to innerHTML — always through
-// `renderMarkdown`, which is the only export that produces insertion-ready HTML.
+// `renderMarkdown` (or `sanitizeHTML`, the DOMPurify step it ends with), the only
+// exports that produce insertion-ready HTML.
 
 import { Marked } from 'marked'
 import createDOMPurify from 'dompurify'
@@ -243,6 +244,11 @@ const SANITIZE_CONFIG = {
   // `javascript:`, `file:`, `data:`, `mailto:` (and any custom scheme) are
   // stripped, so such links are inert.
   ALLOWED_URI_REGEXP: /^https?:/i,
+  // Markdown table alignment (`:-:`, `--:`) arrives as `align` on th/td.
+  // DOMPurify allows `align` but checks its value against the URI pattern
+  // above, which would drop it; listing it as URI-safe skips that check. The
+  // hook below keeps it only on th/td, and only as left/center/right.
+  ADD_URI_SAFE_ATTR: ['align'],
   // Keep it a string we can hand to innerHTML.
   RETURN_DOM: false,
   RETURN_DOM_FRAGMENT: false,
@@ -254,10 +260,13 @@ function installHooks(instance) {
   // Belt-and-suspenders: drop EVERY attribute whose name starts with `on`
   // (case-insensitive) so no event handler can ever survive, independent of the
   // DOMPurify version's built-in list.
-  instance.addHook('uponSanitizeAttribute', (_node, data) => {
+  instance.addHook('uponSanitizeAttribute', (node, data) => {
     const name = (data.attrName || '').toLowerCase()
     if (name.startsWith('on')) {
       data.keepAttr = false
+    } else if (name === 'align') {
+      data.keepAttr = /^t[hd]$/i.test(node.nodeName || '')
+        && /^(left|center|right)$/.test(data.attrValue || '')
     }
   })
   return instance
@@ -289,6 +298,15 @@ function getPurifier() {
  * @returns {string} insertion-ready, sanitized HTML
  */
 export function renderMarkdown(md) {
-  const rawHTML = marked.parse(md ?? '', { async: false })
-  return getPurifier().sanitize(rawHTML, SANITIZE_CONFIG)
+  return sanitizeHTML(marked.parse(md ?? '', { async: false }))
+}
+
+/**
+ * Sanitize an HTML string with the renderer's DOMPurify config and hooks.
+ * `renderMarkdown` calls this on marked's output; exported for tests.
+ * @param {string} html untrusted HTML
+ * @returns {string} insertion-ready, sanitized HTML
+ */
+export function sanitizeHTML(html) {
+  return getPurifier().sanitize(html, SANITIZE_CONFIG)
 }
