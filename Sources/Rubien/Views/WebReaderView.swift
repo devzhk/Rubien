@@ -43,10 +43,7 @@ enum WebReaderMetrics {
     /// hiding panels lets the window narrow to the content floor instead of pinning
     /// every web reader to the worst-case both-panels width.
     static func initialWindowMinWidth(chatVisible: Bool) -> CGFloat {
-        minimumReadableWidth(
-            chatVisible: chatVisible,
-            annotationSidebarVisible: true,
-            chatPanelWidth: defaultChatPanelWidth)
+        minimumReadableWidth(chatVisible: chatVisible, annotationSidebarVisible: true)
     }
 
     private static let contentMinWidthWithoutChat: CGFloat = 540
@@ -56,17 +53,26 @@ enum WebReaderMetrics {
         chatVisible ? contentMinWidthWithChat : contentMinWidthWithoutChat
     }
 
+    /// What a reader window keeps beside the assistant card: the notes sidebar
+    /// (nil when hidden) and the document's floor.
+    static func chatPanelReservedWidth(annotationSidebarWidth: CGFloat?) -> CGFloat {
+        let sidebar = annotationSidebarWidth.map { $0 + sidebarVisibleDividerWidth } ?? 0
+        return sidebar + contentMinWidthWithChat + chatTrailingInset
+    }
+
+    /// The narrowest window that fits the visible panels. The assistant counts at
+    /// its minimum: a wider card shows less in a narrower window rather than
+    /// holding the window open.
     static func minimumReadableWidth(
         chatVisible: Bool,
         annotationSidebarVisible: Bool,
-        annotationSidebarWidth: CGFloat? = nil,
-        chatPanelWidth: CGFloat
+        annotationSidebarWidth: CGFloat? = nil
     ) -> CGFloat {
         contentMinimumWidth(chatVisible: chatVisible)
             + (annotationSidebarVisible
-                ? annotationSidebarWidth ?? annotationSidebarMinWidth
+                ? (annotationSidebarWidth ?? annotationSidebarMinWidth) + sidebarVisibleDividerWidth
                 : 0)
-            + (chatVisible ? chatPanelWidth + chatTrailingInset : 0)
+            + (chatVisible ? AssistantSidebarMetrics.minimumWidth + chatTrailingInset : 0)
     }
 
     static func annotationSidebarWidth(
@@ -2300,6 +2306,7 @@ struct WebReaderView: View {
     @State private var annotationSidebarDragOffset: CGFloat = 0
     @State private var showChatSidebar: Bool
     @State private var chatPanelWidth: CGFloat = WebReaderMetrics.defaultChatPanelWidth
+    @State private var windowWidth = ReaderWindowWidth()
     /// Note-draft text for the selection popover. Lifted from the deleted WebSelectionActionBar
     /// so the shared AnnotationSelectionPopover can take a Binding into the same state across
     /// rebuilds. The `.onChange(of: viewModel.pendingSelection?.text ?? "")` modifier below
@@ -2396,17 +2403,20 @@ struct WebReaderView: View {
             }
             // Reflow, don't occlude: inset the document by the card's width so
             // the text rewraps beside it — docked semantics, floating look.
-            // 12 = the card's 6 pt trailing gutter + a 6 pt gap. (The inset
-            // tracks committed widths; during a card-resize drag the content
-            // reflows on release, not per frame.)
-            .padding(.trailing, showChatSidebar ? chatPanelWidth + WebReaderMetrics.chatTrailingInset : 0)
+            // 12 = the card's 6 pt trailing gutter + a 6 pt gap.
+            .assistantPanelInset(
+                isShown: showChatSidebar, width: chatPanelWidth,
+                limits: chatPanelLimits, spacing: WebReaderMetrics.chatTrailingInset)
             .frame(minWidth: WebReaderMetrics.contentMinimumWidth(chatVisible: showChatSidebar))
             // The assistant floats over the document pane as a resizable card
             // (Phase 3a, details-panel idiom) — anchored to this pane, not the
             // window, so it never covers the annotation sidebar.
             .overlay(alignment: .trailing) {
                 if showChatSidebar, let chatSession = assistant.session, let chatRenderer = assistant.renderer {
-                    FloatingChatPanel(session: chatSession, renderer: chatRenderer, width: $chatPanelWidth) {
+                    FloatingChatPanel(
+                        session: chatSession, renderer: chatRenderer,
+                        width: $chatPanelWidth, limits: chatPanelLimits
+                    ) {
                         setChatSidebarVisible(false)
                     }
                     .padding(.trailing, 6)
@@ -2416,6 +2426,7 @@ struct WebReaderView: View {
             .animation(.easeInOut(duration: 0.22), value: chatPanelWidth)
         }
         .frame(minWidth: currentMinimumWindowWidth, minHeight: WebReaderMetrics.minimumWindowHeight)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth.value = $0 }
         // Keep the NSWindow's own resize floor in step with the visible panels (#5/#13):
         // hiding both panels lets the user narrow the window to the content floor; showing
         // one grows the window if it no longer fits.
@@ -2613,8 +2624,20 @@ struct WebReaderView: View {
         WebReaderMetrics.minimumReadableWidth(
             chatVisible: showChatSidebar,
             annotationSidebarVisible: showAnnotationSidebar,
-            annotationSidebarWidth: annotationSidebarWidth,
-            chatPanelWidth: chatPanelWidth)
+            annotationSidebarWidth: annotationSidebarWidth)
+    }
+
+    /// Up to 65% of the window, while the notes sidebar (as wide as it is mid-drag)
+    /// and the document keep their floors, so widening the card never grows the window.
+    private var chatPanelLimits: AssistantPanelLimits {
+        let sidebar = showAnnotationSidebar
+            ? WebReaderMetrics.annotationSidebarWidth(
+                afterTrailingEdgeTranslation: annotationSidebarDragOffset,
+                from: annotationSidebarWidth)
+            : nil
+        return AssistantPanelLimits(
+            window: windowWidth,
+            reservedWidth: WebReaderMetrics.chatPanelReservedWidth(annotationSidebarWidth: sidebar))
     }
 
     @ViewBuilder

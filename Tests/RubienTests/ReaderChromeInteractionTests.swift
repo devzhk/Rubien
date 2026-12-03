@@ -25,11 +25,21 @@ final class ReaderChromeInteractionTests: XCTestCase {
             FloatingPanelMetrics.width(afterLeadingEdgeTranslation: -80, from: 320, in: 300...640),
             400
         )
+        // A stored width the window can't show: the drag starts from what's on
+        // screen, so the first points of a drag move the edge.
+        XCTAssertEqual(
+            FloatingPanelMetrics.width(afterLeadingEdgeTranslation: 100, from: 1_040, in: 420...651),
+            551
+        )
+        XCTAssertEqual(
+            FloatingPanelMetrics.width(afterLeadingEdgeTranslation: -100, from: 1_040, in: 420...651),
+            651
+        )
     }
 
     func testAssistantSidebarCanResizeToWideConversationLayout() {
         XCTAssertEqual(AssistantSidebarMetrics.composerHorizontalInset, 12)
-        XCTAssertEqual(AssistantSidebarMetrics.widthRange.lowerBound, 420)
+        XCTAssertEqual(AssistantSidebarMetrics.minimumWidth, 420)
         // The panel opens at its minimum, or wide enough for the dictation
         // controls where dictation is offered.
         XCTAssertEqual(
@@ -37,15 +47,87 @@ final class ReaderChromeInteractionTests: XCTestCase {
             DictationEngines.isSupported ? 460 : 420
         )
         XCTAssertEqual(WebReaderMetrics.defaultChatPanelWidth, AssistantSidebarMetrics.defaultWidth)
-        XCTAssertEqual(AssistantSidebarMetrics.widthRange.upperBound, 900)
+    }
+
+    func testAssistantPanelLimitIsAShareOfTheWindow() {
+        // 65% of the window, whatever its size.
+        XCTAssertEqual(AssistantSidebarMetrics.widthRange(windowWidth: 2_000, reservedWidth: 400), 420...1_300)
+        XCTAssertEqual(AssistantSidebarMetrics.widthRange(windowWidth: 3_000, reservedWidth: 400), 420...1_950)
+        // Less where the reader's own content needs the room.
+        XCTAssertEqual(AssistantSidebarMetrics.widthRange(windowWidth: 1_500, reservedWidth: 649), 420...851)
+        // Too narrow for both: the panel keeps its minimum.
+        XCTAssertEqual(AssistantSidebarMetrics.widthRange(windowWidth: 800, reservedWidth: 649), 420...420)
+        // Not measured yet: only the minimum applies.
         XCTAssertEqual(
-            FloatingPanelMetrics.width(
-                afterLeadingEdgeTranslation: -1_000,
-                from: WebReaderMetrics.defaultChatPanelWidth,
-                in: AssistantSidebarMetrics.widthRange
-            ),
+            FloatingPanelMetrics.clamped(
+                900,
+                to: AssistantSidebarMetrics.widthRange(windowWidth: nil, reservedWidth: 649)),
             900
         )
+
+        // A narrower window shows the chosen width clamped, and keeps the choice.
+        let narrow = AssistantSidebarMetrics.widthRange(windowWidth: 1_000, reservedWidth: 400)
+        XCTAssertEqual(narrow, 420...600)
+        XCTAssertEqual(FloatingPanelMetrics.clamped(900, to: narrow), 600)
+        XCTAssertEqual(FloatingPanelMetrics.clamped(300, to: narrow), 420)
+        XCTAssertEqual(FloatingPanelMetrics.clamped(500, to: narrow), 500)
+    }
+
+    func testPDFAssistantPanelLeavesTheOutlineAndPlaneTheirFloors() {
+        let outline: CGFloat = 225
+        let reserved = PDFReaderMetrics.chatPanelReservedWidth(outlineSidebarWidth: outline)
+        XCTAssertEqual(
+            reserved,
+            outline + PDFReaderMetrics.sidebarVisibleDividerWidth
+                + PDFReaderMetrics.planeInset * 2 + PDFReaderMetrics.minimumPlaneWidth
+                + PDFReaderMetrics.chatPanelGap
+        )
+        XCTAssertEqual(reserved, 649)
+        func range(_ window: CGFloat, outline: CGFloat?) -> ClosedRange<CGFloat> {
+            AssistantSidebarMetrics.widthRange(
+                windowWidth: window,
+                reservedWidth: PDFReaderMetrics.chatPanelReservedWidth(outlineSidebarWidth: outline))
+        }
+        // With the outline open, the outline and the plane's floor limit a
+        // 1500-pt window before 65% does.
+        XCTAssertEqual(range(1_500, outline: outline).upperBound, 1_500 - reserved)
+        // With it hidden, the panel gets 65% of the window.
+        XCTAssertEqual(range(1_500, outline: nil).upperBound, 975)
+        XCTAssertEqual(range(3_000, outline: outline).upperBound, 1_950)
+        XCTAssertEqual(range(900, outline: outline), 420...420)
+    }
+
+    func testWebAssistantPanelLeavesTheDocumentItsFloor() {
+        let sidebar: CGFloat = 225
+        func range(_ window: CGFloat, sidebar: CGFloat?) -> ClosedRange<CGFloat> {
+            AssistantSidebarMetrics.widthRange(
+                windowWidth: window,
+                reservedWidth: WebReaderMetrics.chatPanelReservedWidth(annotationSidebarWidth: sidebar))
+        }
+        // Sidebar + divider + the document's floor + the card's inset leave 942.
+        XCTAssertEqual(
+            sidebar + WebReaderMetrics.sidebarVisibleDividerWidth
+                + WebReaderMetrics.contentMinimumWidth(chatVisible: true)
+                + WebReaderMetrics.chatTrailingInset + range(1_500, sidebar: sidebar).upperBound,
+            1_500
+        )
+        XCTAssertEqual(range(1_500, sidebar: nil).upperBound, 975)
+    }
+
+    func testWebReaderWindowFloorIgnoresHowWideTheCardWasDragged() {
+        // The card was dragged to its cap with the notes hidden; showing the notes
+        // must not push the floor past the window. The floor counts the card at
+        // its minimum, and the card shows less instead.
+        let window: CGFloat = 1_200
+        let floorWithNotes = WebReaderMetrics.minimumReadableWidth(
+            chatVisible: true, annotationSidebarVisible: true, annotationSidebarWidth: 225)
+        XCTAssertLessThanOrEqual(floorWithNotes, window)
+        // At that floor the document still gets its own minimum beside the card.
+        let cardAtFloor = AssistantSidebarMetrics.widthRange(
+            windowWidth: floorWithNotes,
+            reservedWidth: WebReaderMetrics.chatPanelReservedWidth(annotationSidebarWidth: 225)
+        ).upperBound
+        XCTAssertEqual(cardAtFloor, AssistantSidebarMetrics.minimumWidth)
     }
 
     func testPDFSidebarWidthClampsTrailingEdgeDragToRange() {
@@ -99,13 +181,11 @@ final class ReaderChromeInteractionTests: XCTestCase {
         let defaultFloor = WebReaderMetrics.minimumReadableWidth(
             chatVisible: true,
             annotationSidebarVisible: true,
-            annotationSidebarWidth: 225,
-            chatPanelWidth: WebReaderMetrics.defaultChatPanelWidth)
+            annotationSidebarWidth: 225)
         let widerFloor = WebReaderMetrics.minimumReadableWidth(
             chatVisible: true,
             annotationSidebarVisible: true,
-            annotationSidebarWidth: 325,
-            chatPanelWidth: WebReaderMetrics.defaultChatPanelWidth)
+            annotationSidebarWidth: 325)
         XCTAssertEqual(widerFloor - defaultFloor, 100)
     }
 
@@ -113,8 +193,7 @@ final class ReaderChromeInteractionTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             WebReaderMetrics.minimumReadableWidth(
                 chatVisible: true,
-                annotationSidebarVisible: true,
-                chatPanelWidth: WebReaderMetrics.defaultChatPanelWidth
+                annotationSidebarVisible: true
             ),
             ReaderWindowMetrics.defaultPreferredWidth
         )
@@ -128,16 +207,14 @@ final class ReaderChromeInteractionTests: XCTestCase {
             WebReaderMetrics.initialWindowMinWidth(chatVisible: true),
             WebReaderMetrics.minimumReadableWidth(
                 chatVisible: true,
-                annotationSidebarVisible: true,
-                chatPanelWidth: WebReaderMetrics.defaultChatPanelWidth
+                annotationSidebarVisible: true
             )
         )
         XCTAssertEqual(
             WebReaderMetrics.initialWindowMinWidth(chatVisible: false),
             WebReaderMetrics.minimumReadableWidth(
                 chatVisible: false,
-                annotationSidebarVisible: true,
-                chatPanelWidth: WebReaderMetrics.defaultChatPanelWidth
+                annotationSidebarVisible: true
             )
         )
         XCTAssertLessThan(
@@ -151,8 +228,7 @@ final class ReaderChromeInteractionTests: XCTestCase {
         // well under the old unconditional worst-case (972) that pinned every
         // web reader regardless of panel state.
         let bothHidden = WebReaderMetrics.minimumReadableWidth(
-            chatVisible: false, annotationSidebarVisible: false,
-            chatPanelWidth: WebReaderMetrics.defaultChatPanelWidth)
+            chatVisible: false, annotationSidebarVisible: false)
         XCTAssertEqual(bothHidden, WebReaderMetrics.contentMinimumWidth(chatVisible: false))
         XCTAssertLessThan(bothHidden, WebReaderMetrics.initialWindowMinWidth(chatVisible: true))
     }

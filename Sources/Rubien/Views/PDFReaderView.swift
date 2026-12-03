@@ -37,6 +37,21 @@ enum PDFReaderMetrics {
             from: storedWidth ?? defaultSidebarWidth,
             in: sidebarWidthRange)
     }
+
+    /// The white PDF plane's floor.
+    static let minimumPlaneWidth: CGFloat = 400
+    /// The plane's inset from the window edges and from the outline sidebar.
+    static let planeInset: CGFloat = 8
+    /// Added to the plane's trailing inset beside the assistant card; with the
+    /// card's own 6 pt inset this leaves a 6 pt gap between them.
+    static let chatPanelGap: CGFloat = 4
+
+    /// What a reader window keeps beside the assistant card: the outline sidebar
+    /// (nil when hidden) and the PDF plane's floor.
+    static func chatPanelReservedWidth(outlineSidebarWidth: CGFloat?) -> CGFloat {
+        let outline = outlineSidebarWidth.map { $0 + sidebarVisibleDividerWidth } ?? 0
+        return outline + planeInset * 2 + minimumPlaneWidth + chatPanelGap
+    }
 }
 
 enum AnnotationTool: String, CaseIterable {
@@ -496,7 +511,9 @@ struct PDFReaderView: View {
     // window; visible pane state is window-local while transcript content is durable. Floats as a card over
     // the content (details-panel idiom), not a docked pane.
     @State private var showChatSidebar: Bool
+    /// The width the user chose; `chatPanelLimits` decides how much of it shows.
     @State private var chatPanelWidth: CGFloat = AssistantSidebarMetrics.defaultWidth
+    @State private var readerWidth = ReaderWindowWidth()
 
     @StateObject private var assistant: ReaderAssistantState
 
@@ -581,7 +598,7 @@ struct PDFReaderView: View {
                             .allowsHitTesting(false)
                     }
                 }
-                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: PDFReaderMetrics.minimumPlaneWidth, maxWidth: .infinity, maxHeight: .infinity)
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color.white)
@@ -594,21 +611,21 @@ struct PDFReaderView: View {
                         )
                 )
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.10), radius: 6, x: 0, y: 2)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, PDFReaderMetrics.planeInset)
                 .padding(.top, 8)
                 .padding(.bottom, 8)
                 // Reflow, don't occlude: shrink the white plane by the chat
-                // card's width so the page refits beside it. +4 keeps a 6 pt gap
-                // to the card given the 8 pt gutter above and the card's insets.
-                // (Tracks committed widths — during a card-resize drag the plane
-                // reflows on release, not per frame.)
-                .padding(.trailing, showChatSidebar ? chatPanelWidth + 4 : 0)
+                // card's width so the page refits beside it, with a 6 pt gap.
+                .assistantPanelInset(
+                    isShown: showChatSidebar, width: chatPanelWidth,
+                    limits: chatPanelLimits, spacing: PDFReaderMetrics.chatPanelGap)
                 .background(pdfContainerBackground)
                 .ignoresSafeArea(.container, edges: .top)
 
             }
         }
         .frame(minWidth: 800, minHeight: 600)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { readerWidth.value = $0 }
         .background {
             pdfContainerBackground
                 .ignoresSafeArea(.container, edges: .top)
@@ -618,7 +635,10 @@ struct PDFReaderView: View {
         // (outline/search/notes/info) live in the LEFT sidebar's tabs.
         .overlay(alignment: .trailing) {
             if showChatSidebar, let chatSession = assistant.session, let chatRenderer = assistant.renderer {
-                FloatingChatPanel(session: chatSession, renderer: chatRenderer, width: $chatPanelWidth) {
+                FloatingChatPanel(
+                    session: chatSession, renderer: chatRenderer,
+                    width: $chatPanelWidth, limits: chatPanelLimits
+                ) {
                     setChatSidebarVisible(false)
                 }
                 .padding(.trailing, 6)
@@ -715,6 +735,20 @@ struct PDFReaderView: View {
         guard assistant.session != nil else { return }
         showChatSidebar = visible
         if persist { RubienPreferences.assistantSidebarVisible = visible }
+    }
+
+    /// Up to 65% of the window, while the outline (as wide as it is mid-drag) and
+    /// the PDF plane keep their floors.
+    private var chatPanelLimits: AssistantPanelLimits {
+        let outline = showOutlineSidebar
+            ? PDFReaderMetrics.sidebarWidth(
+                afterTrailingEdgeTranslation: outlineDragOffset,
+                from: outlineSidebarWidth,
+                in: PDFReaderMetrics.sidebarWidthRange)
+            : nil
+        return AssistantPanelLimits(
+            window: readerWidth,
+            reservedWidth: PDFReaderMetrics.chatPanelReservedWidth(outlineSidebarWidth: outline))
     }
 
     @ViewBuilder

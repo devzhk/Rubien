@@ -17,7 +17,13 @@ enum FloatingPanelMetrics {
         from width: CGFloat,
         in range: ClosedRange<CGFloat>
     ) -> CGFloat {
-        min(max(width - translation, range.lowerBound), range.upperBound)
+        // From the width on screen, which a narrow window may hold below `width`.
+        clamped(clamped(width, to: range) - translation, to: range)
+    }
+
+    /// The width a panel shows for a stored `width` while its range is `range`.
+    static func clamped(_ width: CGFloat, to range: ClosedRange<CGFloat>) -> CGFloat {
+        min(max(width, range.lowerBound), range.upperBound)
     }
 }
 
@@ -48,11 +54,15 @@ struct FloatingPanel<Content: View>: View {
                         dragOffset = translation
                     },
                     onDragEnded: { translation in
-                        width = FloatingPanelMetrics.width(
-                            afterLeadingEdgeTranslation: translation,
-                            from: width,
-                            in: range
-                        )
+                        // A click that doesn't move keeps a stored width the
+                        // window is too narrow to show.
+                        if translation != 0 {
+                            width = FloatingPanelMetrics.width(
+                                afterLeadingEdgeTranslation: translation,
+                                from: width,
+                                in: range
+                            )
+                        }
                         dragOffset = 0
                     }
                 )

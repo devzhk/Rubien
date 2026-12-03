@@ -2185,8 +2185,71 @@ enum AssistantSidebarMetrics {
     /// this much to show every label in full while a response is streaming.
     /// Narrower than this, down to the minimum, the row shortens its labels.
     static var defaultWidth: CGFloat { DictationEngines.isSupported ? 460 : minimumWidth }
-    static let maximumWidth: CGFloat = 900
-    static let widthRange: ClosedRange<CGFloat> = minimumWidth...maximumWidth
+    /// The most of a reader window the panel may take. A share rather than a
+    /// fixed width, so the limit grows and shrinks with the window.
+    static let maximumWindowShare: CGFloat = 0.65
+
+    /// The panel's range in a reader window `windowWidth` wide whose own content
+    /// needs `reservedWidth`: up to 65% of the window, less where the content needs
+    /// the room. The minimum still wins on a window too narrow for both. Before
+    /// the reader has measured its window (`nil`), only the minimum applies.
+    static func widthRange(windowWidth: CGFloat?, reservedWidth: CGFloat) -> ClosedRange<CGFloat> {
+        guard let windowWidth else { return minimumWidth...CGFloat.greatestFiniteMagnitude }
+        let limit = min(windowWidth * maximumWindowShare, windowWidth - reservedWidth)
+        return minimumWidth...max(minimumWidth, limit)
+    }
+}
+
+/// A reader window's measured width. The reader writes it on every frame of a live
+/// resize but never reads it in its own `body`: only the assistant card and the
+/// room the reader leaves for it do, so a resize re-runs those small views rather
+/// than the whole reader.
+@Observable
+final class ReaderWindowWidth {
+    var value: CGFloat?
+}
+
+/// How wide a reader's assistant card may be right now: `AssistantSidebarMetrics.widthRange`
+/// for the measured window, given what the reader's own content needs beside the card.
+struct AssistantPanelLimits {
+    let window: ReaderWindowWidth
+    let reservedWidth: CGFloat
+
+    var range: ClosedRange<CGFloat> {
+        AssistantSidebarMetrics.widthRange(windowWidth: window.value, reservedWidth: reservedWidth)
+    }
+
+    /// The width the card shows for the user's chosen `width`. A narrower window
+    /// shows less without forgetting the choice.
+    func visibleWidth(for width: CGFloat) -> CGFloat {
+        FloatingPanelMetrics.clamped(width, to: range)
+    }
+}
+
+extension View {
+    /// Insets reader content on the trailing edge by the assistant card's visible
+    /// width plus `spacing`, so the content reflows beside the card instead of
+    /// under it. Tracks committed widths: during a card-resize drag the content
+    /// reflows on release, not per frame.
+    func assistantPanelInset(
+        isShown: Bool, width: CGFloat, limits: AssistantPanelLimits, spacing: CGFloat
+    ) -> some View {
+        AssistantPanelInset(isShown: isShown, width: width, limits: limits, spacing: spacing, content: self)
+    }
+}
+
+/// A view of its own so that reading the measured window width re-runs only this,
+/// not the reader that builds `content`.
+private struct AssistantPanelInset<Content: View>: View {
+    let isShown: Bool
+    let width: CGFloat
+    let limits: AssistantPanelLimits
+    let spacing: CGFloat
+    let content: Content
+
+    var body: some View {
+        content.padding(.trailing, isShown ? limits.visibleWidth(for: width) + spacing : 0)
+    }
 }
 
 /// The assistant as a floating card over the reader's content — the details-panel
@@ -2200,10 +2263,11 @@ struct FloatingChatPanel: View {
     let session: ChatSessionController
     let renderer: ChatTranscriptController
     @Binding var width: CGFloat
+    let limits: AssistantPanelLimits
     let onClose: () -> Void
 
     var body: some View {
-        FloatingPanel(width: $width, range: AssistantSidebarMetrics.widthRange) {
+        FloatingPanel(width: $width, range: limits.range) {
             ChatSidebarView(session: session, renderer: renderer, onClose: onClose)
                 .background(Color.chatSurface)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
