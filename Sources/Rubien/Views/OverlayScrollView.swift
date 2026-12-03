@@ -11,10 +11,57 @@ struct OverlayScrollView<Content: View>: View {
 
     var body: some View {
         if #available(macOS 26.0, *) {
-            ScrollView { content }
+            // SwiftUI's own scroll view keeps the sidebar column's automatic
+            // glass (an AppKit scroll view blocks it). The probe gives it the
+            // same mini overlay scrollers as the PDF view.
+            ScrollView {
+                content.background(ElegantScrollerProbe())
+            }
         } else {
             LegacyOverlayScrollView { content }
         }
+    }
+}
+
+/// Styles the `NSScrollView` behind a SwiftUI `ScrollView` with
+/// `applyRubienElegantScrollers()`. Place it in the scroll content; it finds
+/// the scroll view once it is in a window, on each update, and again when the
+/// system scroller style changes (a mouse plugged in, or the "Show scroll bars"
+/// setting), which resets the scroll view's style.
+private struct ElegantScrollerProbe: NSViewRepresentable {
+    func makeNSView(context: Context) -> ProbeView { ProbeView() }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.styleEnclosingScrollView()
+    }
+
+    final class ProbeView: NSView {
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(preferredScrollerStyleDidChange),
+                name: NSScroller.preferredScrollerStyleDidChangeNotification,
+                object: nil)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        @objc private func preferredScrollerStyleDidChange(_ notification: Notification) {
+            // After AppKit's own observers have applied the new style.
+            DispatchQueue.main.async { [weak self] in self?.styleEnclosingScrollView() }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            styleEnclosingScrollView()
+        }
+
+        func styleEnclosingScrollView() {
+            enclosingScrollView?.applyRubienElegantScrollers()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
 

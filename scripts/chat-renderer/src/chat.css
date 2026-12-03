@@ -113,6 +113,8 @@ body {
   overflow-x: hidden;
   overscroll-behavior-y: none;
   scrollbar-color: var(--chat-scroll-thumb) transparent;
+  /* Matches the narrower native scrollers in the reader sidebars. */
+  scrollbar-width: thin;
   padding: 14px 12px 22px;
   display: flex;
   flex-direction: column;

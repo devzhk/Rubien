@@ -638,3 +638,46 @@ test('stick-to-bottom: a reply scrolled away from mid-stream still pills exactly
   await tick()
   assert.equal(pill().textContent, '1 new message', 'streaming growth is not re-counted per delta')
 })
+
+test('a resize keeps a scrolled-up reader on the same text; a following reader stays pinned', async () => {
+  const { window, R, T } = await boot()
+  R.loadTranscript(Array.from({ length: 10 }, (_, seq) => ({ role: 'assistant', body: `message ${seq}`, seq })))
+  await tick()
+  // jsdom has no layout: fake a column of 10 messages, each `height` tall with its
+  // paragraph inset by 10px. A text-size change or narrower sidebar makes them taller.
+  let height = 100
+  let top = 0
+  const transcript = T()
+  const scrollHeight = () => 10 * height
+  Object.defineProperty(transcript, 'scrollHeight', { configurable: true, get: scrollHeight })
+  Object.defineProperty(transcript, 'clientHeight', { configurable: true, get: () => 300 })
+  Object.defineProperty(transcript, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: (value) => { top = Math.max(0, Math.min(value, scrollHeight() - 300)) },
+  })
+  const messages = [...transcript.children]
+  messages.forEach((message, index) => {
+    const rect = (inset) => () => {
+      const y = index * height + inset - top
+      return { top: y, bottom: y + height - 2 * inset }
+    }
+    message.getBoundingClientRect = rect(0)
+    message.querySelector('.chat-bubble p').getBoundingClientRect = rect(10)
+  })
+  const paragraphTop = (index) => messages[index].querySelector('p').getBoundingClientRect().top
+
+  top = 450
+  transcript.dispatchEvent(new window.Event('scroll'))
+  assert.equal(paragraphTop(4), -40)
+  height = 150
+  window.dispatchEvent(new window.Event('resize'))
+  assert.equal(paragraphTop(4), -40, 'the paragraph at the top of the view stays put')
+  assert.equal(top, 650)
+
+  top = scrollHeight() - 300
+  transcript.dispatchEvent(new window.Event('scroll'))
+  height = 200
+  window.dispatchEvent(new window.Event('resize'))
+  assert.equal(top, scrollHeight() - 300, 'a reader at the bottom stays at the bottom')
+})

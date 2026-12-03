@@ -387,9 +387,6 @@ final class ComposerNSTextView: NSTextView {
 /// 5 pt line-fragment padding (the placeholder overlay aligns to it), growing with
 /// the ZStack sizer and scrolling internally past the frame cap.
 struct ComposerTextView: NSViewRepresentable {
-    /// Matches the transcript renderer's 14 px base message text.
-    static let messageFontSize: CGFloat = 14
-
     /// The draft. The editor starts from it when created and publishes every
     /// edit to it; renders never write it back into the editor (see
     /// `Coordinator.update`).
@@ -407,6 +404,8 @@ struct ComposerTextView: NSViewRepresentable {
     var onDragTargeted: (Bool) -> Void
     var dictationBridge: ComposerDictationBridge? = nil
     var onToggleDictation: () -> Bool = { false }
+    /// Point size of the typed text (Settings → Assistant → Text size).
+    var fontSize = CGFloat(AssistantChatTextSize.defaultPointSize)
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -426,7 +425,7 @@ struct ComposerTextView: NSViewRepresentable {
         scrollView.focusRingType = .none
         scrollView.applyRubienElegantScrollers()
 
-        let textView = Self.makeTextView()
+        let textView = Self.makeTextView(fontSize: fontSize)
         textView.delegate = context.coordinator
         context.coordinator.textView = textView
         textView.string = initialText
@@ -444,7 +443,9 @@ struct ComposerTextView: NSViewRepresentable {
 
     /// The editor's text-system configuration, apart from the SwiftUI wiring, so
     /// tests can drive the same text view the composer uses.
-    static func makeTextView() -> ComposerNSTextView {
+    static func makeTextView(
+        fontSize: CGFloat = CGFloat(AssistantChatTextSize.defaultPointSize)
+    ) -> ComposerNSTextView {
         let textView = ComposerNSTextView()
         textView.autoresizingMask = [.width]
         textView.isVerticallyResizable = true
@@ -461,9 +462,26 @@ struct ComposerTextView: NSViewRepresentable {
         textView.usesFontPanel = false
         textView.drawsBackground = false
         textView.focusRingType = .none
-        textView.font = .systemFont(ofSize: Self.messageFontSize)
+        textView.font = .systemFont(ofSize: fontSize)
         textView.textColor = .textColor
         return textView
+    }
+
+    /// Re-sizes the editor's text when the Settings text size changes, or when
+    /// undo brings back text typed at an earlier size. The text is plain, so this
+    /// sets the whole text and what is typed next.
+    static func applyFontSize(_ fontSize: CGFloat, to textView: NSTextView) {
+        func isCurrent(_ font: Any?) -> Bool { (font as? NSFont)?.pointSize == fontSize }
+        var current = isCurrent(textView.typingAttributes[.font])
+        if current, let storage = textView.textStorage {
+            storage.enumerateAttribute(.font, in: NSRange(location: 0, length: storage.length)) { font, _, stop in
+                if !isCurrent(font) {
+                    current = false
+                    stop.pointee = true
+                }
+            }
+        }
+        if !current { textView.font = .systemFont(ofSize: fontSize) }
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
@@ -521,6 +539,7 @@ struct ComposerTextView: NSViewRepresentable {
             textView.onDragTargeted = view.onDragTargeted
             textView.dictationBridge = view.dictationBridge
             textView.onToggleDictation = view.onToggleDictation
+            ComposerTextView.applyFontSize(view.fontSize, to: textView)
             syncExternalSelection(view.selection, into: textView)
 
             if view.focusRequestCount != honoredFocusRequestCount {
@@ -583,6 +602,7 @@ struct ComposerTextView: NSViewRepresentable {
         }
 
         private func publishText(from textView: NSTextView) {
+            ComposerTextView.applyFontSize(parent.fontSize, to: textView)
             let latest = textView.string
             lastPublishedText = latest
             parent.text = latest

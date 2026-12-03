@@ -178,6 +178,9 @@ struct ChatSurfaceView: View {
     @State private var supplementAttach: SupplementAttachPresentation?
     @State private var editingQueuedMessageID: UUID?
     @State private var queuedMessageEditDraft = ""
+    /// Settings → Assistant → Text size; the composer types at this size.
+    @AppStorage(RubienPreferences.assistantChatTextSizeKey)
+    private var chatTextSize = AssistantChatTextSize.defaultPointSize
     @Environment(\.colorScheme) private var colorScheme
 
     // The surface's modifiers are split across `layout`, `sessionObservingLayout`
@@ -1650,7 +1653,7 @@ struct ChatSurfaceView: View {
     private var composerEmptyGuidance: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(configuration.isHome ? "Ask Rubien:" : "Chat about document:")
-                .font(.system(size: ChatSurfaceTypography.controlFontSize, weight: .medium))
+                .font(.system(size: ChatSurfaceTypography.controlFontSize * textScale, weight: .medium))
             HStack(alignment: .top, spacing: Self.composerHintGridSpacing) {
                 VStack(alignment: .leading, spacing: 3) {
                     composerHint("⌘↩", "Send")
@@ -1681,10 +1684,20 @@ struct ChatSurfaceView: View {
         HStack(alignment: .firstTextBaseline, spacing: Self.composerHintColumnSpacing) {
             Text(key)
                 .lineLimit(1)
-                .frame(width: Self.composerHintKeyWidth, alignment: keyAlignment)
+                .frame(width: Self.composerHintKeyWidth * textScale, alignment: keyAlignment)
             Text(label)
         }
-        .font(.system(size: ChatSurfaceTypography.controlFontSize))
+        .font(.system(size: ChatSurfaceTypography.controlFontSize * textScale))
+    }
+
+    private var composerFontSize: CGFloat {
+        CGFloat(AssistantChatTextSize.pointSize(forStored: chatTextSize))
+    }
+
+    /// The Settings text size relative to the default; the empty-composer hints
+    /// and the editor's height cap follow it along with the typed text.
+    private var textScale: CGFloat {
+        CGFloat(AssistantChatTextSize.scale(forStored: chatTextSize))
     }
 
     private var composerEditor: some View {
@@ -1694,7 +1707,7 @@ struct ChatSurfaceView: View {
             // to the max — a bare TextEditor fills any height it is offered. The
             // trailing space makes a trailing newline count as a line.
             Text(draft.isEmpty ? " " : draft + " ")
-                .font(.system(size: ComposerTextView.messageFontSize))
+                .font(.system(size: composerFontSize))
                 .padding(.horizontal, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .opacity(0)
@@ -1716,7 +1729,8 @@ struct ChatSurfaceView: View {
                 onAttachImageData: { session.stagePastedImage($0, suggestedName: $1) },
                 onDragTargeted: { isDropTargeted = $0 },
                 dictationBridge: dictationBridge,
-                onToggleDictation: toggleDictation
+                onToggleDictation: toggleDictation,
+                fontSize: composerFontSize
             )
                 .popover(
                     isPresented: mentionPopoverPresented,
@@ -1727,7 +1741,7 @@ struct ChatSurfaceView: View {
                 }
         }
         // Grow with content up to ~6 lines, then the editor scrolls internally.
-        .frame(maxHeight: 120)
+        .frame(maxHeight: 120 * textScale)
         // Inner margin so the cursor/text never hugs the border.
         .padding(.vertical, 2)
     }

@@ -44,6 +44,9 @@ struct RubienSettingsView: View {
     /// menu always agree. Choices are written through `DictationLanguage.choose`.
     @AppStorage(RubienPreferences.assistantDictationLocaleIdentifierKey)
     private var dictationLocaleIdentifier = ""
+    /// Observed by every open transcript and composer, so a pick applies at once.
+    @AppStorage(RubienPreferences.assistantChatTextSizeKey)
+    private var chatTextSize = AssistantChatTextSize.defaultPointSize
     @State private var dictationSupportedLocales: [Locale] = []
     @State private var codexRuntimeMetrics =
         CodexRuntimeMetricsStore.shared.snapshot()
@@ -465,6 +468,7 @@ struct RubienSettingsView: View {
             if DictationEngines.isSupported {
                 assistantDictationSection
             }
+            assistantAppearanceSection
             Section {
                 Button {
                     showAssistantAdvanced.toggle()
@@ -875,6 +879,28 @@ struct RubienSettingsView: View {
             Text(String(localized: "Permissions", bundle: .module))
         } footer: {
             Text(String(localized: "Applies to new conversations. Your agent rules apply, so Rubien may not ask first when connected tools are enabled.", bundle: .module))
+        }
+    }
+
+    private var assistantAppearanceSection: some View {
+        Section {
+            Picker(selection: Binding(
+                get: { AssistantChatTextSize.pointSize(forStored: chatTextSize) },
+                set: { chatTextSize = $0 })) {
+                ForEach(AssistantChatTextSize.pointSizes, id: \.self) { size in
+                    if size == AssistantChatTextSize.defaultPointSize {
+                        Text(String(localized: "\(Int(size)) pt (Default)", bundle: .module)).tag(size)
+                    } else {
+                        Text(String(localized: "\(Int(size)) pt", bundle: .module)).tag(size)
+                    }
+                }
+            } label: {
+                Text(String(localized: "Text size", bundle: .module))
+            }
+        } header: {
+            Text(String(localized: "Appearance", bundle: .module))
+        } footer: {
+            Text(String(localized: "Sets the size of conversation text and of what you type in the composer. ⌘+ and ⌘− also change it from any window; ⌘0 restores the default.", bundle: .module))
         }
     }
 

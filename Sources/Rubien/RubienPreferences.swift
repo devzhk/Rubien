@@ -278,6 +278,11 @@ enum RubienPreferences {
         }
     }
 
+    /// Point size of Assistant conversation text (transcript and composer input).
+    /// Unset means `AssistantChatTextSize.defaultPointSize`. Views observe it with
+    /// `@AppStorage` and read it through `AssistantChatTextSize.pointSize(forStored:)`.
+    static let assistantChatTextSizeKey = "Rubien.assistant.chatTextSize"
+
     /// Dictation languages recently chosen, most recent first, as BCP-47
     /// identifiers; at most `assistantDictationRecentLocaleLimit`. The system
     /// language is never recorded. Listed in the composer's language menu.

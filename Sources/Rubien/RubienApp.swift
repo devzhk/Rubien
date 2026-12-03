@@ -101,6 +101,9 @@ struct RubienApp: App {
         .commands {
             ReferenceExportMenuCommands()
         }
+        .commands {
+            AssistantTextSizeCommands()
+        }
         #if canImport(Sparkle)
         .commands {
             UpdateMenuCommands()
@@ -151,6 +154,7 @@ struct RubienApp: App {
 
 class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var activationCancellables = Set<AnyCancellable>()
+    private var assistantTextSizeKeyMonitor: Any?
     @MainActor private lazy var providerTermination = ProviderUpdateTermination()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -160,6 +164,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+
+        assistantTextSizeKeyMonitor = AssistantTextSizeCommands.installCommandEqualsMonitor()
 
         // Show `.help(…)` tooltips a bit sooner than AppKit's slow default.
         // Registration domain only: volatile, not written to the user's prefs,

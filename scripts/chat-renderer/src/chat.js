@@ -41,6 +41,10 @@ let stickToBottom = true
 let unseenCount = 0 // discrete items added while scrolled up
 let streamingCounted = false // has the OPEN assistant bubble been counted as unseen?
 let jumpPill = null
+// While scrolled up: the elements at the top of the view and their offsets from
+// its top edge, so a resize or text-size change, which reflows everything, can
+// put them back. The block inside the bubble first, its message as a fallback.
+let readingAnchors = []
 
 // --- KaTeX --------------------------------------------------------------------
 
@@ -333,14 +337,48 @@ function onUserScroll() {
   stickToBottom = isNearBottom()
   if (stickToBottom) unseenCount = 0
   updateJumpPill()
+  captureReadingAnchors()
 }
 
-// The sidebar is resizable: growing it can bring the bottom into view without any
-// scroll event. Keep a following user pinned; otherwise re-derive follow-state (a
-// taller viewport may now be "at bottom", clearing a now-stale pill).
+// First child whose bottom is below `top` (children are stacked vertically).
+function firstChildBelow(parent, top) {
+  const items = parent.children
+  let lo = 0
+  let hi = items.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (items[mid].getBoundingClientRect().bottom > top) hi = mid
+    else lo = mid + 1
+  }
+  return items[lo] ?? null
+}
+
+function captureReadingAnchors() {
+  readingAnchors = []
+  if (!transcript || stickToBottom) return
+  const top = transcript.getBoundingClientRect().top
+  const item = firstChildBelow(transcript, top)
+  const bubble = item?.querySelector(':scope > .chat-bubble')
+  for (const el of [bubble && firstChildBelow(bubble, top), item]) {
+    if (el) readingAnchors.push({ el, offset: el.getBoundingClientRect().top - top })
+  }
+}
+
+// The sidebar is resizable and the text size changes page zoom; either reflows
+// the transcript without a scroll event. Keep a following user pinned; otherwise
+// keep what they were reading in place, then re-derive follow-state (a taller
+// viewport may now be "at bottom", clearing a now-stale pill).
 function onViewportResize() {
-  if (stickToBottom) scrollToBottom()
-  else onUserScroll()
+  if (stickToBottom) {
+    scrollToBottom()
+    return
+  }
+  const anchor = readingAnchors.find(({ el }) => el.isConnected)
+  if (anchor) {
+    const top = anchor.el.getBoundingClientRect().top - transcript.getBoundingClientRect().top
+    transcript.scrollTop += top - anchor.offset
+  }
+  onUserScroll()
 }
 
 // --- Rendering ----------------------------------------------------------------

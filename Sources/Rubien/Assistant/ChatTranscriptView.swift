@@ -23,6 +23,11 @@ struct ChatTranscriptView: NSViewRepresentable {
     /// card's attach-suggestion hints) instead of `onAddPaperSource`.
     var onAddPaperSourceRequest: ((ChatPaperAddRequest) -> Void)? = nil
 
+    /// Settings → Assistant → Text size, applied as page zoom (see
+    /// `AssistantChatTextSize`).
+    @AppStorage(RubienPreferences.assistantChatTextSizeKey)
+    private var chatTextSize = AssistantChatTextSize.defaultPointSize
+
     private static let logger = RubienLogger(subsystem: "com.rubien.app", category: "AssistantChat")
 
     func makeCoordinator() -> Coordinator {
@@ -51,6 +56,7 @@ struct ChatTranscriptView: NSViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.setValue(false, forKey: "drawsBackground")
         webView.allowsMagnification = false
+        applyTextSize(to: webView)
         // The DOM transcript is the sole vertical scroll surface. If the
         // enclosing WKWebView scroll view also rubber-bands, trackpad momentum
         // at the transcript boundary reveals blank space and activates a second
@@ -82,7 +88,18 @@ struct ChatTranscriptView: NSViewRepresentable {
         }
     }
 
+    /// The renderer's CSS is laid out at a 14 px base; zooming the page keeps its
+    /// spacing in proportion to the text and lets its width breakpoints follow.
+    /// The transcript keeps its bottom pin through the resize this causes.
+    private func applyTextSize(to webView: WKWebView) {
+        let zoom = CGFloat(AssistantChatTextSize.scale(forStored: chatTextSize))
+        if webView.pageZoom != zoom {
+            webView.pageZoom = zoom
+        }
+    }
+
     func updateNSView(_ webView: WKWebView, context: Context) {
+        applyTextSize(to: webView)
         // Theme and content are pushed imperatively through the controller. Keep
         // action closures current because the representable's Coordinator may
         // outlive the particular ContentView value that first created it.
