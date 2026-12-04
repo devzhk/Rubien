@@ -1750,7 +1750,7 @@ struct JobsCreate: ParsableCommand {
     @Option(help: "Assistant prompt") var prompt: String
     @Option(help: "Comma-separated weekdays (mon..sun), daily, weekdays, or weekends") var weekdays: String
     @Option(help: "Local wall-clock time in HH:mm") var time: String
-    @Option(help: "Provider: claude or codex") var provider: String = "claude"
+    @Option(help: "Provider: claude, codex, or antigravity") var provider: String = "claude"
     @Option(help: "Provider model override") var model: String?
     @Option(help: "Provider effort override") var effort: String?
     @Flag(name: .customLong("paused"), help: "Create the job paused") var paused = false
@@ -1792,7 +1792,7 @@ struct JobsUpdate: ParsableCommand {
     @Option(help: "Assistant prompt") var prompt: String?
     @Option(help: "Comma-separated weekdays (mon..sun), daily, weekdays, or weekends") var weekdays: String?
     @Option(help: "Local wall-clock time in HH:mm") var time: String?
-    @Option(help: "Provider: claude or codex") var provider: String?
+    @Option(help: "Provider: claude, codex, or antigravity") var provider: String?
     @Option(help: "Provider model override; pass an empty string to clear") var model: String?
     @Option(help: "Provider effort override; pass an empty string to clear") var effort: String?
     @Option(help: "Whether the job is enabled: true or false") var enabled: Bool?
@@ -1971,15 +1971,18 @@ func parseAssistantProvider(_ raw: String) throws -> AssistantProvider {
     return provider
 }
 
-/// A provider that can run scheduled jobs. A recognized provider that cannot
-/// run them yet gets its own error rather than "invalid".
+/// A provider that can run scheduled jobs. Every recognized provider is
+/// accepted, Antigravity included while the app still hides it: the app's
+/// runner reports a provider it cannot run as unavailable when the job runs.
+/// A recognized provider that cannot run scheduled jobs gets its own error
+/// rather than "invalid".
 func parseScheduledProvider(_ raw: String) throws -> ScheduledJobProvider {
     let provider = ScheduledJobProvider(rawValue: raw.lowercased())
     guard provider.isSupported else {
-        throw ValidationError("Invalid provider '\(raw)'. Use claude or codex.")
+        throw ValidationError("Invalid provider '\(raw)'. Use claude, codex, or antigravity.")
     }
     guard provider.isSchedulable else {
-        throw ValidationError("Provider '\(provider.rawValue)' cannot run scheduled jobs yet. Use claude or codex.")
+        throw ValidationError("Provider '\(provider.rawValue)' cannot run scheduled jobs.")
     }
     return provider
 }

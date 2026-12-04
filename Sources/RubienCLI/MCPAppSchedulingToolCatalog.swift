@@ -43,7 +43,7 @@ enum MCPAppSchedulingToolCatalog {
                 ],
                 "provider": [
                     "type": "string",
-                    "enum": ["claude", "codex"],
+                    "enum": ["claude", "codex", "antigravity"],
                     "description": "Assistant provider; defaults to claude",
                 ],
                 "model": [

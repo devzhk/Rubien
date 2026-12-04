@@ -312,12 +312,103 @@ final class ScheduledJobRunnerTests: XCTestCase {
         XCTAssertNotNil(provider.lastRequest)
     }
 
-    private func makeClaim(database: AppDatabase) throws -> ScheduledJobExecutionClaim {
+    // MARK: Antigravity end to end (fake `agy acp`)
+
+    @MainActor
+    func testAntigravityForbiddenToolFailsTheRunAndRecordsTheToolsName() async throws {
+        let database = try AppDatabase(DatabaseQueue())
+        let claim = try makeClaim(database: database, provider: .antigravity)
+        let scratch = try makeScratch()
+        let workspace = scratch.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["turn": ["steps": [
+            ["text": "Let me hand this off."],
+            ["update": ["sessionUpdate": "tool_call", "toolCallId": "call_s", "name": "invoke_subagent",
+                        "status": "in_progress", "rawInput": [:]] as [String: Any]],
+            ["hang": true],
+        ]]]).write(to: workspace.appendingPathComponent("fake-agy.json"))
+        let provider = makeAntigravity(scratch: scratch)
+        let runner = ScheduledJobRunner(
+            database: database,
+            providerFactory: { $0 == .antigravity ? provider : nil },
+            workspaceProvider: { workspace },
+            attributionStore: nil
+        )
+
+        var events: [AgentEvent] = []
+        let possibleResult = await runner.execute(claim, onEvent: { events.append($0) })
+        await provider.shutdownAndWait()
+        let result = try XCTUnwrap(possibleResult)
+
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertEqual(result.failureKind, .providerFailed)
+        XCTAssertNotNil(result.providerSessionId)
+        XCTAssertTrue(events.contains(.providerNotice(
+            "Antigravity tried to use `invoke_subagent`, which Rubien doesn’t allow, so this scheduled run failed.")))
+        let argv = try XCTUnwrap(try JSONSerialization.jsonObject(
+            with: Data(contentsOf: workspace.appendingPathComponent("fake-agy-argv.json"))) as? [String: Any])
+        XCTAssertEqual((argv["argv"] as? [String])?.first, "acp")
+    }
+
+    @MainActor
+    func testAntigravityRunWithUnisolatedToolsFailsToLaunch() async throws {
+        let database = try AppDatabase(DatabaseQueue())
+        let claim = try makeClaim(database: database, provider: .antigravity)
+        let scratch = try makeScratch()
+        let workspace = scratch.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let plugin = scratch.appendingPathComponent("home/config/plugins/tasks", isDirectory: true)
+        try FileManager.default.createDirectory(at: plugin, withIntermediateDirectories: true)
+        let provider = makeAntigravity(scratch: scratch)
+        let runner = ScheduledJobRunner(
+            database: database,
+            providerFactory: { _ in provider },
+            workspaceProvider: { workspace },
+            attributionStore: nil
+        )
+
+        let possibleResult = await runner.execute(claim)
+        await provider.shutdownAndWait()
+        let result = try XCTUnwrap(possibleResult)
+
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertEqual(result.failureKind, .launchFailed)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: workspace.appendingPathComponent("fake-agy-argv.json").path), "agy never started")
+    }
+
+    private func makeScratch() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scheduled agy \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func makeAntigravity(scratch: URL) -> AntigravityProvider {
+        let fake = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/fake-agy-acp.py").path
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake)
+        return AntigravityProvider(
+            executableOverride: fake,
+            contentChannel: nil,
+            home: scratch.appendingPathComponent("home", isDirectory: true),
+            idleTimeout: .seconds(60),
+            requestTimeout: 10,
+            sessionRegistry: AntigravitySessionRegistry(),
+            modelCatalog: AntigravityModelCatalog(storeURL: nil),
+            maintenanceStore: ProviderSetupStore(root: scratch.appendingPathComponent("ProviderManagement")))
+    }
+
+    private func makeClaim(
+        database: AppDatabase,
+        provider: ScheduledJobProvider = .claude
+    ) throws -> ScheduledJobExecutionClaim {
         let job = try database.createScheduledJob(.init(
             name: "Morning papers",
             prompt: "Find recent papers",
             recurrence: .init(weekdayMask: 127, localMinuteOfDay: 8 * 60),
-            provider: .claude
+            provider: provider
         ))
         return try database.claimManualScheduledJob(id: job.id)
     }

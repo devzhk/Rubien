@@ -82,6 +82,7 @@ final class AntigravityProvider: AgentProvider {
     let kind: AgentProviderKind = .antigravity
 
     private let engine: AntigravityEngine
+    private let history: AntigravityHistory
     private let tokens = AntigravityTurnTokens()
 
     init(
@@ -105,6 +106,11 @@ final class AntigravityProvider: AgentProvider {
             registry: sessionRegistry,
             catalog: modelCatalog,
             maintenanceStore: maintenanceStore)
+        history = AntigravityHistory(
+            executableOverride: executableOverride,
+            home: home,
+            registry: sessionRegistry,
+            requestTimeout: requestTimeout)
     }
 
     func isAvailable() async -> AgentAvailability {
@@ -191,6 +197,30 @@ final class AntigravityProvider: AgentProvider {
     /// Test seam: the live process id, if any.
     func processIDForTesting() async -> pid_t? {
         await engine.processIDForTesting()
+    }
+
+    // MARK: Provider History (Phase 4)
+    //
+    // Recents from `session/list`, transcripts from a `session/load` replay, each
+    // in a short-lived history process (see `AntigravityHistory`). Content search
+    // stays the protocol default (completed `[]`): ACP has no search, and a
+    // replay per session would be a process-heavy scan.
+
+    func recentSessionsResult(
+        workspaceURL: URL, limit: Int, referenceID: Int64?, deadline: Date?
+    ) async -> AgentSessionQueryResult {
+        await history.recentSessions(
+            workspaceURL: workspaceURL, limit: limit, referenceID: referenceID, deadline: deadline)
+    }
+
+    func sessionTranscript(sessionID: String, workspaceURL: URL) async -> [ChatRenderMessage] {
+        await sessionTranscriptResult(sessionID: sessionID, workspaceURL: workspaceURL).messages
+    }
+
+    func sessionTranscriptResult(
+        sessionID: String, workspaceURL: URL
+    ) async -> AgentTranscriptQueryResult {
+        await history.transcript(sessionID: sessionID, workspaceURL: workspaceURL)
     }
 }
 
@@ -427,8 +457,12 @@ actor AntigravityEngine {
             self.request = request
             self.continuation = continuation
             self.identityObserver = identityObserver
-            self.mapper = ACPTurnMapper(textIDPrefix: "agy:\(token.uuidString.lowercased())")
+            self.mapper = ACPTurnMapper(
+                textIDPrefix: "agy:\(token.uuidString.lowercased())",
+                forbiddenToolOutcome: request.executionMode == .scheduled ? .failed : .interrupted)
         }
+
+        var isScheduled: Bool { request.executionMode == .scheduled }
     }
 
     private let executableOverride: String?
@@ -513,6 +547,7 @@ actor AntigravityEngine {
     private func run(_ turn: Turn) async {
         do {
             let attachments = try Self.attachmentBlocks(turn.request.attachments)
+            if turn.isScheduled { try AntigravityIsolation.verify(home: home) }
             let runtime = try await ensureRuntime(workspace: turn.request.workspaceURL)
             turn.runtimeGeneration = runtime.generation
             guard try await proceed(turn) else { return }
@@ -954,6 +989,10 @@ actor AntigravityEngine {
             await runtime.connection.respond(id: id, result: ACPProtocol.permissionOutcome(selectedOptionID: nil))
             return
         }
+        if turn.isScheduled {
+            await answerScheduledPermission(turn, id: id, request: request, name: name, runtime: runtime)
+            return
+        }
         let uiID = id.uiString
         turn.permissions[uiID] = Turn.Permission(rpcID: id, request: request)
         emit(
@@ -971,8 +1010,35 @@ actor AntigravityEngine {
         turn.policyStopped = true
         logger.notice("cancelling Antigravity turn: tool \(tool) is not allowed")
         await sendCancel(turn)
-        emit(turn, .providerNotice(
-            "Antigravity tried to use `\(tool)`, which Rubien doesn’t allow, so this turn was stopped."))
+        emit(turn, .providerNotice(turn.isScheduled
+            ? "Antigravity tried to use `\(tool)`, which Rubien doesn’t allow, so this scheduled run failed."
+            : "Antigravity tried to use `\(tool)`, which Rubien doesn’t allow, so this turn was stopped."))
+    }
+
+    static let scheduledDenialReason = "Scheduled jobs can’t use tools that need approval."
+
+    /// Phase 4: nobody is present to approve a scheduled run, so the provider
+    /// answers every permission itself. Antigravity asks even for Rubien's reads
+    /// (Phase 0), so the silent-read Rubien tools — the only ones the run's
+    /// `--read-only` server exposes, and the ones Claude's scheduled runs
+    /// pre-allow with `--allowedTools` — are allowed; everything else (commands,
+    /// file writes, reads outside the workspace) is denied and the call reported
+    /// denied at once.
+    private func answerScheduledPermission(
+        _ turn: Turn, id: ACPMessageID, request: ACPPermissionRequest, name: String, runtime: Runtime
+    ) async {
+        let allow = Self.scheduledRunAllows(name)
+        await runtime.connection.respond(
+            id: id, result: ACPProtocol.permissionOutcome(selectedOptionID: request.optionID(allow: allow)))
+        guard !allow else { return }
+        for mapped in turn.mapper.deny(request.toolCall, reason: Self.scheduledDenialReason) {
+            emit(turn, mapped.event, itemID: mapped.providerItemID)
+        }
+    }
+
+    static func scheduledRunAllows(_ normalizedName: String) -> Bool {
+        normalizedName.hasPrefix("\(MCPContentChannel.serverName)/")
+            && AssistantToolApprovalPolicy.isSilentReadTool(normalizedName)
     }
 
     // MARK: External controls
@@ -1125,6 +1191,501 @@ actor AntigravityEngine {
                     uri: attachment.stagedURL.standardizedFileURL.absoluteString,
                     mimeType: mediaType, text: text)
             }
+        }
+    }
+}
+
+// MARK: - Scheduled isolation (Phase 4)
+
+/// Scheduled runs fail closed, like Codex: before a scheduled `agy acp` starts,
+/// Rubien's Antigravity home must carry no tools of its own. agy 1.5.23 lays the
+/// home out as `<gemini-dir>/config/mcp_config.json` (global MCP servers; agy
+/// creates it empty), `config/plugins/<name>/` (user plugins, which can bundle MCP
+/// servers, hooks, and skills), and `config/hooks.json` (shell hooks). Each must
+/// be absent or empty; anything else, or anything unreadable, throws
+/// `isolationUnavailable`. Antigravity's built-in plugins live under
+/// `antigravity-cli/builtin/` and are not the user's.
+enum AntigravityIsolation {
+    static func verify(home: URL) throws {
+        let config = home.appendingPathComponent("config", isDirectory: true)
+        guard isEmptyConfiguration(at: config.appendingPathComponent("mcp_config.json")),
+              isEmptyConfiguration(at: config.appendingPathComponent("hooks.json")),
+              hasNoEntries(at: config.appendingPathComponent("plugins", isDirectory: true))
+        else { throw AgentProviderError.isolationUnavailable }
+    }
+
+    /// Absent, blank, or a JSON object whose values are all empty (`{}`,
+    /// `{"mcpServers": {}}`).
+    static func isEmptyConfiguration(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        guard let data = try? Data(contentsOf: url) else { return false }
+        guard !String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return true }
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return false }
+        return object.values.allSatisfy { value in
+            if let dictionary = value as? [String: Any] { return dictionary.isEmpty }
+            if let array = value as? [Any] { return array.isEmpty }
+            return false
+        }
+    }
+
+    /// Absent, or a directory with nothing but hidden entries.
+    static func hasNoEntries(at url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return true }
+        guard isDirectory.boolValue,
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path)
+        else { return false }
+        return entries.allSatisfy { $0.hasPrefix(".") }
+    }
+}
+
+// MARK: - Provider History (Phase 4)
+
+/// Explicit Provider History over ACP: `session/list` for recents, and a
+/// `session/load` replay for a transcript and for the "This document"
+/// attribution (`ACPHistoryReplay`).
+///
+/// Process ownership (decision 5: a session has exactly one live process):
+///   • Every History operation runs in its OWN short-lived `agy acp` — never a
+///     turn's process — closed with stdin EOF when the operation ends. One process
+///     per operation, never one per row.
+///   • Listing attaches no session.
+///   • A load first claims its session in `AntigravitySessionRegistry`. A provider
+///     whose turn is using the session refuses, and the read reports itself not
+///     admitted (busy). An idle owner is reaped; its next turn reattaches with
+///     `session/resume`. A turn that wants the session while History holds it
+///     closes the history process instead of waiting.
+///   • The claim is released only after the session is closed (`session/close`)
+///     or its process is gone, so a history process never runs against a session
+///     another process is using.
+actor AntigravityHistory {
+    struct CacheEntry: Sendable {
+        let updatedAt: Date
+        let firstUserText: String?
+        let referencedIDs: Set<Int64>
+    }
+
+    static let cacheLimit = 64
+    /// `session/list` pages read per lookup, at most.
+    static let listPageLimit = 5
+    /// A "This document" lookup reads this many candidates per requested row.
+    static let scopedOverfetch = 4
+    static let untitledPreview = "Untitled Antigravity conversation"
+
+    private let executableOverride: String?
+    private let home: URL
+    private let registry: AntigravitySessionRegistry
+    private let requestTimeout: TimeInterval
+    private var cache: [String: CacheEntry] = [:]
+    private var cacheOrder: [String] = []
+    private let logger = RubienLogger(subsystem: "com.rubien.assistant", category: "AntigravityHistory")
+
+    init(
+        executableOverride: String?,
+        home: URL,
+        registry: AntigravitySessionRegistry,
+        requestTimeout: TimeInterval
+    ) {
+        self.executableOverride = executableOverride
+        self.home = home
+        self.registry = registry
+        self.requestTimeout = requestTimeout
+    }
+
+    // MARK: Recents
+
+    func recentSessions(
+        workspaceURL: URL, limit: Int, referenceID: Int64?, deadline requested: Date?
+    ) async -> AgentSessionQueryResult {
+        guard limit > 0 else { return .completed([]) }
+        // No home yet: Rubien has never run Antigravity, so there is nothing to
+        // list (and listing must not create the home).
+        guard FileManager.default.fileExists(atPath: home.path) else { return .completed([]) }
+        let deadline = min(requested ?? .distantFuture, Date().addingTimeInterval(requestTimeout))
+        let process: AntigravityHistoryProcess
+        do {
+            process = try await start(workspaceURL: workspaceURL, deadline: deadline)
+        } catch {
+            return Self.queryFailure(error)
+        }
+        guard process.info.supportsList else {
+            await process.close()
+            return .completed([])
+        }
+
+        var candidates: [ACPSessionInfo] = []
+        var seen: Set<String> = []
+        var cursor: String?
+        let wanted = referenceID == nil ? limit : limit * Self.scopedOverfetch
+        let workspacePath = Self.canonicalPath(workspaceURL)
+        for _ in 0..<Self.listPageLimit {
+            guard let timeout = Self.remaining(until: deadline) else {
+                await process.close()
+                return AgentSessionQueryResult(sessions: [], didTimeOut: true)
+            }
+            let page: ACPSessionList
+            do {
+                page = try await process.list(cwd: workspaceURL.path, cursor: cursor, timeout: timeout)
+            } catch {
+                await process.close()
+                return Self.queryFailure(error)
+            }
+            for session in page.sessions where seen.insert(session.sessionID).inserted {
+                // `cwd` scopes the list server-side; re-check in case a release
+                // ignores it, as Codex's search does.
+                guard session.cwd.map({ Self.canonicalPath(URL(fileURLWithPath: $0)) == workspacePath }) ?? true
+                else { continue }
+                candidates.append(session)
+            }
+            cursor = page.nextCursor
+            if candidates.count >= wanted || cursor == nil { break }
+        }
+        candidates.sort { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+
+        guard let referenceID else {
+            await process.close()
+            return .completed(candidates.prefix(limit).map { summary($0, workspaceURL: workspaceURL) })
+        }
+        let scoped = await attributedSessions(
+            candidates, referenceID: referenceID, limit: limit,
+            workspaceURL: workspaceURL, process: process, deadline: deadline)
+        await process.close()
+        return scoped
+    }
+
+    /// Keep the candidates whose replayed Rubien tool calls address `referenceID`,
+    /// loading each (cached by `updatedAt`) in the one history process.
+    private func attributedSessions(
+        _ candidates: [ACPSessionInfo], referenceID: Int64, limit: Int,
+        workspaceURL: URL, process: AntigravityHistoryProcess, deadline: Date
+    ) async -> AgentSessionQueryResult {
+        var kept: [AgentSessionSummary] = []
+        for candidate in candidates where kept.count < limit {
+            let entry: CacheEntry
+            if let cached = cachedEntry(candidate, workspaceURL: workspaceURL) {
+                entry = cached
+            } else {
+                // Without `session/close` a loaded session could only be released
+                // by ending the process, so one process could not scan many rows.
+                guard process.info.supportsClose, process.info.supportsLoad else { break }
+                guard let timeout = Self.remaining(until: deadline) else {
+                    return AgentSessionQueryResult(sessions: kept, didTimeOut: true)
+                }
+                switch await load(candidate.sessionID, in: process, workspaceURL: workspaceURL, timeout: timeout) {
+                case .loaded(let replay):
+                    entry = CacheEntry(
+                        updatedAt: candidate.updatedAt ?? .distantPast,
+                        firstUserText: replay.firstUserText,
+                        referencedIDs: replay.referencedIDs)
+                    store(entry, for: candidate, workspaceURL: workspaceURL)
+                case .busy, .notFound:
+                    continue
+                case .failed:
+                    // Timed out, or a turn took the session and closed this
+                    // process: keep what was found and offer a retry.
+                    return AgentSessionQueryResult(sessions: kept, didTimeOut: true)
+                }
+            }
+            if entry.referencedIDs.contains(referenceID) {
+                kept.append(summary(candidate, workspaceURL: workspaceURL))
+            }
+        }
+        return .completed(kept)
+    }
+
+    /// The row: Antigravity's own title, else the first user message a previous
+    /// replay saw, else a generic label.
+    private func summary(_ session: ACPSessionInfo, workspaceURL: URL) -> AgentSessionSummary {
+        let fallback = cache[Self.cacheKey(session.sessionID, workspaceURL: workspaceURL)]?.firstUserText
+        let preview = session.title ?? fallback ?? Self.untitledPreview
+        return AgentSessionSummary(
+            id: session.sessionID,
+            preview: ACPProtocol.collapsed(preview, limit: 240),
+            date: session.updatedAt ?? .distantPast)
+    }
+
+    // MARK: Transcript
+
+    func transcript(sessionID: String, workspaceURL: URL) async -> AgentTranscriptQueryResult {
+        guard FileManager.default.fileExists(atPath: home.path) else { return .completed([]) }
+        let deadline = Date().addingTimeInterval(requestTimeout * AntigravityEngine.loadTimeoutMultiplier)
+        let process: AntigravityHistoryProcess
+        do {
+            process = try await start(workspaceURL: workspaceURL, deadline: deadline)
+        } catch {
+            logger.info("history process failed to start: \(error.localizedDescription)")
+            return .unavailable
+        }
+        guard process.info.supportsLoad, let timeout = Self.remaining(until: deadline) else {
+            await process.close()
+            return process.info.supportsLoad ? .unavailable : .completed([])
+        }
+        let outcome = await load(sessionID, in: process, workspaceURL: workspaceURL, timeout: timeout)
+        await process.close()
+        switch outcome {
+        case .loaded(let replay):
+            return .completed(replay.messages)
+        case .notFound:
+            return .completed([])
+        case .busy, .failed:
+            // Not admitted: a turn is using the session (or the read failed), so
+            // an import stays retryable.
+            return .unavailable
+        }
+    }
+
+    // MARK: Loading
+
+    private enum LoadOutcome {
+        case loaded(ACPHistoryReplay)
+        case busy
+        case notFound
+        case failed
+    }
+
+    /// Claim, load, and release one session in `process`.
+    private func load(
+        _ sessionID: String, in process: AntigravityHistoryProcess,
+        workspaceURL: URL, timeout: TimeInterval
+    ) async -> LoadOutcome {
+        let ownerID = UUID()
+        let claimed = await registry.claim(sessionID, ownerID: ownerID) { _ in
+            // A turn wants the session: this read gives way at once.
+            await process.close()
+            return true
+        }
+        guard claimed else {
+            logger.info("history load skipped: session \(sessionID) is in an active turn")
+            return .busy
+        }
+        let outcome: LoadOutcome
+        do {
+            let replay = try await process.load(sessionID: sessionID, cwd: workspaceURL.path, timeout: timeout)
+            if process.info.supportsClose {
+                _ = try await process.closeSession(sessionID, timeout: min(requestTimeout, 5))
+            } else {
+                await process.close()
+            }
+            outcome = .loaded(replay)
+        } catch ACPConnectionError.remote(let error) where error.code == ACPRemoteError.sessionNotFound {
+            outcome = .notFound
+        } catch {
+            // Never release a session this process may still hold.
+            await process.close()
+            outcome = .failed
+        }
+        await registry.relinquish(sessionID, ownerID: ownerID)
+        return outcome
+    }
+
+    private func start(workspaceURL: URL, deadline: Date) async throws -> AntigravityHistoryProcess {
+        guard let path = AntigravityInvocation.resolveExecutable(override: executableOverride) else {
+            throw AgentProviderError.executableNotFound(executableOverride ?? AntigravityInvocation.binaryName)
+        }
+        guard let timeout = Self.remaining(until: deadline) else {
+            throw ACPConnectionError.timedOut(method: "initialize")
+        }
+        var isDirectory: ObjCBool = false
+        let workingDirectory = FileManager.default.fileExists(atPath: workspaceURL.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue ? workspaceURL.path : home.path
+        return try await AntigravityHistoryProcess.start(
+            executablePath: path, home: home, workingDirectory: workingDirectory, timeout: timeout)
+    }
+
+    // MARK: Cache
+
+    private func cachedEntry(_ session: ACPSessionInfo, workspaceURL: URL) -> CacheEntry? {
+        let key = Self.cacheKey(session.sessionID, workspaceURL: workspaceURL)
+        guard let updatedAt = session.updatedAt, let entry = cache[key], entry.updatedAt == updatedAt
+        else { return nil }
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        return entry
+    }
+
+    private func store(_ entry: CacheEntry, for session: ACPSessionInfo, workspaceURL: URL) {
+        guard session.updatedAt != nil else { return }
+        let key = Self.cacheKey(session.sessionID, workspaceURL: workspaceURL)
+        cache[key] = entry
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        while cacheOrder.count > Self.cacheLimit {
+            cache.removeValue(forKey: cacheOrder.removeFirst())
+        }
+    }
+
+    // MARK: Helpers
+
+    private static func cacheKey(_ sessionID: String, workspaceURL: URL) -> String {
+        canonicalPath(workspaceURL) + "\0" + sessionID
+    }
+
+    private static func canonicalPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private static func remaining(until deadline: Date) -> TimeInterval? {
+        let remaining = deadline.timeIntervalSinceNow
+        return remaining > 0 ? remaining : nil
+    }
+
+    private static func queryFailure(_ error: Error) -> AgentSessionQueryResult {
+        switch error {
+        case ACPConnectionError.timedOut:
+            return AgentSessionQueryResult(sessions: [], didTimeOut: true)
+        case ACPConnectionError.remote(let remote) where remote.isAuthenticationRequired:
+            return AgentSessionQueryResult(
+                sessions: [], didTimeOut: false,
+                failureMessage: "Antigravity isn’t signed in. Sign in, then try again.")
+        case ACPConnectionError.remote(let remote):
+            return AgentSessionQueryResult(
+                sessions: [], didTimeOut: false,
+                failureMessage: "Antigravity couldn’t list conversations: \(remote.message)")
+        case ACPConnectionError.closed(let notice):
+            return AgentSessionQueryResult(
+                sessions: [], didTimeOut: false,
+                failureMessage: notice ?? "Antigravity stopped before listing conversations.")
+        default:
+            return .failed(error)
+        }
+    }
+}
+
+/// One short-lived `agy acp` for a History operation: the turn-free subset of
+/// the engine's runtime (same binary, argv, environment, and home). It answers
+/// no prompts, so any agent→client request is refused, and `session/update`s are
+/// collected only while a load of that session is in flight.
+final class AntigravityHistoryProcess: @unchecked Sendable {
+    let connection: ACPConnection
+    let info: ACPInitializeResult
+    private let sink: ReplaySink
+
+    private init(connection: ACPConnection, info: ACPInitializeResult, sink: ReplaySink) {
+        self.connection = connection
+        self.info = info
+        self.sink = sink
+    }
+
+    static func start(
+        executablePath: String, home: URL, workingDirectory: String, timeout: TimeInterval
+    ) async throws -> AntigravityHistoryProcess {
+        let sink = ReplaySink()
+        let handlers = ACPConnectionHandlers(
+            notification: { method, params in
+                guard method == "session/update",
+                      let (sessionID, update) = ACPSessionUpdate.decode(params.value)
+                else { return }
+                sink.record(sessionID: sessionID, update: update)
+            },
+            request: { id, method, _ in
+                guard let connection = sink.connection else { return }
+                if method == "session/request_permission" {
+                    await connection.respond(id: id, result: ACPProtocol.permissionOutcome(selectedOptionID: nil))
+                } else {
+                    await connection.respondError(
+                        id: id, code: ACPRemoteError.methodNotFound,
+                        message: "Rubien does not support \(method).")
+                }
+            })
+        let connection: ACPConnection
+        do {
+            connection = try ACPConnection.spawn(
+                executablePath: executablePath,
+                arguments: AntigravityInvocation.arguments(home: home),
+                environment: AntigravityInvocation.environment(
+                    binaryDirectory: (executablePath as NSString).deletingLastPathComponent),
+                workingDirectory: workingDirectory,
+                handlers: handlers)
+        } catch let error as AgentProviderError {
+            throw error
+        } catch {
+            throw AgentProviderError.spawnFailed(code: -1)
+        }
+        sink.connection = connection
+        await connection.start()
+        do {
+            let result = try await connection.request(
+                "initialize",
+                params: ACPProtocol.initializeParams(
+                    clientVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"),
+                timeout: timeout)
+            return AntigravityHistoryProcess(
+                connection: connection, info: ACPInitializeResult(result.value), sink: sink)
+        } catch {
+            await connection.close()
+            throw error
+        }
+    }
+
+    func list(cwd: String, cursor: String?, timeout: TimeInterval) async throws -> ACPSessionList {
+        let result = try await connection.request(
+            "session/list", params: ACPProtocol.sessionListParams(cwd: cwd, cursor: cursor), timeout: timeout)
+        return ACPSessionList(result.value)
+    }
+
+    /// `session/load` with no MCP servers (a replay needs none, and attaching
+    /// Rubien's would spawn a `rubien-cli mcp` child for nothing). Every update
+    /// the agent replays arrives before the response (ordered reader).
+    func load(sessionID: String, cwd: String, timeout: TimeInterval) async throws -> ACPHistoryReplay {
+        sink.begin(sessionID)
+        do {
+            _ = try await connection.request(
+                "session/load",
+                params: ACPProtocol.sessionAttachParams(sessionID: sessionID, cwd: cwd, mcpServers: []),
+                timeout: timeout)
+        } catch {
+            _ = sink.end()
+            throw error
+        }
+        return ACPHistoryReplay(updates: sink.end())
+    }
+
+    func closeSession(_ sessionID: String, timeout: TimeInterval) async throws -> ACPJSONObject {
+        try await connection.request(
+            "session/close", params: ACPProtocol.sessionParams(sessionID: sessionID), timeout: timeout)
+    }
+
+    /// stdin EOF, then the bounded terminate. Idempotent.
+    func close() async {
+        await connection.close()
+    }
+
+    /// The replay collector, shared with the connection's handlers.
+    private final class ReplaySink: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sessionID: String?
+        private var updates: [ACPSessionUpdate] = []
+        private weak var storedConnection: ACPConnection?
+
+        var connection: ACPConnection? {
+            get { lock.lock(); defer { lock.unlock() }; return storedConnection }
+            set { lock.lock(); storedConnection = newValue; lock.unlock() }
+        }
+
+        func begin(_ sessionID: String) {
+            lock.lock()
+            self.sessionID = sessionID
+            updates.removeAll()
+            lock.unlock()
+        }
+
+        func record(sessionID: String?, update: ACPSessionUpdate) {
+            lock.lock()
+            if let current = self.sessionID, sessionID == nil || sessionID == current {
+                updates.append(update)
+            }
+            lock.unlock()
+        }
+
+        func end() -> [ACPSessionUpdate] {
+            lock.lock(); defer { lock.unlock() }
+            sessionID = nil
+            let collected = updates
+            updates.removeAll()
+            return collected
         }
     }
 }

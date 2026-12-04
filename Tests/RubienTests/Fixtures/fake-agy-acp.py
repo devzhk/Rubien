@@ -23,6 +23,13 @@ Config keys (all optional):
   defaultModel (default "gemini-4-neon"), defaultThought (default "high")
   replay [updates]                          session/update payloads sent before
                                             the session/load response
+  replays {sessionId: [updates]}            per-session replay (wins over replay)
+  sessions [entry]                          session/list entries ({sessionId,
+                                            cwd, title, updatedAt}); see
+                                            HISTORY_HANDLERS below
+  listPageSize (int)                        page session/list with nextCursor
+  listError {code, message}                 reject session/list
+  listCapability (bool, default true)       advertise sessionCapabilities.list
   turns [turn] or turn {...}                per prompt (by prompt index, last repeats):
       steps [step]   in order; a step is one of
           {"update": {...}}                 a session/update payload
@@ -209,6 +216,28 @@ def handle_authenticate(req_id, params):
         respond(req_id, {})
 
 
+def handle_session_list(req_id, params, cfg):
+    """Provider History: `session/list`, paged by `listPageSize` when set."""
+    if "listError" in cfg:
+        respond_error(req_id, cfg["listError"])
+        return
+    sessions = cfg.get("sessions", [])
+    size = cfg.get("listPageSize")
+    if not size:
+        respond(req_id, {"sessions": sessions})
+        return
+    start = int(params.get("cursor") or 0)
+    page = {"sessions": sessions[start:start + size]}
+    if start + size < len(sessions):
+        page["nextCursor"] = str(start + size)
+    respond(req_id, page)
+
+
+# Methods handled outside the main dispatch chain (kept separate so the chain
+# stays small): method -> handler(req_id, params, cfg).
+HISTORY_HANDLERS = {"session/list": handle_session_list}
+
+
 def main():
     with open("fake-agy-argv.json", "w") as handle:
         json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(),
@@ -237,6 +266,9 @@ def main():
                 with STATE_LOCK:
                     CANCELLED.add(params.get("sessionId"))
             continue
+        if method in HISTORY_HANDLERS:
+            HISTORY_HANDLERS[method](req_id, params, cfg)
+            continue
         if method == "initialize":
             meta = {"antigravity": {"systemPrompt": {"append": True}}} if cfg.get("systemPromptAppend", True) else {}
             respond(req_id, {
@@ -244,7 +276,8 @@ def main():
                 "agentCapabilities": {
                     "loadSession": True,
                     "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
-                    "sessionCapabilities": {"resume": {}, "close": {}, "load": {}, "list": {}},
+                    "sessionCapabilities": dict({"resume": {}, "close": {}, "load": {}},
+                                                **({"list": {}} if cfg.get("listCapability", True) else {})),
                     "_meta": meta,
                 },
                 "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.23"},
@@ -266,7 +299,7 @@ def main():
             session_id = params.get("sessionId")
             SESSIONS.pop(session_id, None)  # reattach resets model and thinking level
             if method == "session/load":
-                for payload in cfg.get("replay", []):
+                for payload in cfg.get("replays", {}).get(session_id, cfg.get("replay", [])):
                     update(session_id, payload)
             respond(req_id, {"configOptions": config_options(session_id)})
         elif method == "session/set_config_option":

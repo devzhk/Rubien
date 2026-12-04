@@ -602,10 +602,11 @@ private struct ScheduledJobEditor: View {
     @State private var provider: ScheduledJobProvider
     @State private var model: String
     @State private var effort: String
-    @State private var codexModels: [CodexModelInfo] = []
-    @State private var codexCatalogLoaded = false
-    @State private var codexCatalogAvailable = true
-    @State private var codexCatalogLoadGeneration = 0
+    /// The discovered catalog of the selected provider (Codex, Antigravity).
+    @State private var discoveredModels: [AgentModelInfo] = []
+    @State private var catalogLoaded = false
+    @State private var catalogAvailable = true
+    @State private var catalogLoadGeneration = 0
     @State private var webAccess: Bool
     @State private var notifyOnCompletion: Bool
     @State private var notificationAuthorizationStatus: UNAuthorizationStatus?
@@ -628,9 +629,10 @@ private struct ScheduledJobEditor: View {
         components.minute = minute % 60
         _time = State(initialValue: Calendar.current.date(from: components) ?? Date())
         _isEnabled = State(initialValue: job?.isEnabled ?? true)
-        // A default backend that cannot run scheduled jobs yet falls back to Claude.
+        // A default backend this editor doesn't offer falls back to Claude.
         let preferredProvider = ScheduledJobProvider(RubienPreferences.assistantProvider)
-        let defaultProvider: ScheduledJobProvider = preferredProvider.isSchedulable ? preferredProvider : .claude
+        let defaultProvider: ScheduledJobProvider = ScheduledJobEditorOptions.offeredProviders
+            .contains(preferredProvider) ? preferredProvider : .claude
         let initialProvider = job?.provider ?? defaultProvider
         _provider = State(initialValue: initialProvider)
         _model = State(initialValue: ScheduledJobEditorOptions.initialOverride(
@@ -692,10 +694,10 @@ private struct ScheduledJobEditor: View {
 
                 Section("Assistant") {
                     Picker("Provider", selection: $provider) {
-                        if !ScheduledJobProvider.schedulableCases.contains(provider) {
+                        if !ScheduledJobEditorOptions.offeredProviders.contains(provider) {
                             Text(provider.displayName).tag(provider)
                         }
-                        ForEach(ScheduledJobProvider.schedulableCases, id: \.self) { provider in
+                        ForEach(ScheduledJobEditorOptions.offeredProviders, id: \.self) { provider in
                             Text(provider.displayName).tag(provider)
                         }
                     }
@@ -713,7 +715,7 @@ private struct ScheduledJobEditor: View {
                     }
                     .disabled(provider.agentProviderKind == nil)
 
-                    if provider == .codex, codexCatalogLoaded, !codexCatalogAvailable {
+                    if provider == .codex, catalogLoaded, !catalogAvailable {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Label(
                                 "Couldn’t load models from Codex. The saved or default model will be used.",
@@ -723,13 +725,24 @@ private struct ScheduledJobEditor: View {
                             .foregroundStyle(.secondary)
                             Spacer()
                             Button("Retry") {
-                                Task { await loadCodexCatalog(forceReload: true) }
+                                Task { await loadDiscoveredCatalog(forceReload: true) }
                             }
                             .controlSize(.small)
                         }
+                    } else if provider == .antigravity, catalogLoaded, discoveredModels.isEmpty {
+                        // Antigravity reports its models only inside a conversation.
+                        Label(
+                            "Antigravity lists its models after its first conversation. Its default model will be used.",
+                            systemImage: "info.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
 
-                    Toggle("Web search", isOn: $webAccess)
+                    // Antigravity's web search can't be turned off.
+                    if ScheduledJobEditorOptions.showsWebSearchToggle(provider: provider) {
+                        Toggle("Web search", isOn: $webAccess)
+                    }
                 }
 
                 Section {
@@ -766,13 +779,18 @@ private struct ScheduledJobEditor: View {
         }
         .frame(width: 380, height: 650)
         .onChange(of: provider) { _, newProvider in
-            model = Self.defaultModel(for: newProvider, codexModels: codexModels)
+            // The catalog belongs to the previous provider; the task below loads
+            // the new one's.
+            discoveredModels = []
+            catalogLoaded = false
+            catalogAvailable = true
+            model = Self.defaultModel(for: newProvider)
             effort = Self.defaultEffort(for: newProvider)
             ensureEffortIsSupported()
         }
         .task(id: provider) {
-            guard provider == .codex else { return }
-            await loadCodexCatalog()
+            guard provider == .codex || provider == .antigravity else { return }
+            await loadDiscoveredCatalog()
         }
         .task(id: notifyOnCompletion) {
             guard notifyOnCompletion else { return }
@@ -787,16 +805,16 @@ private struct ScheduledJobEditor: View {
     private var modelChoices: [(label: String, value: String)] {
         ScheduledJobEditorOptions.modelRows(
             provider: provider,
-            codexModels: codexModels,
+            discoveredModels: discoveredModels,
             current: model,
-            catalogLoaded: codexCatalogLoaded
+            catalogLoaded: catalogLoaded
         )
     }
 
     private var effortChoices: [(label: String, value: String)] {
         ScheduledJobEditorOptions.effortRows(
             provider: provider,
-            codexModels: codexModels,
+            discoveredModels: discoveredModels,
             model: model,
             current: effort
         )
@@ -874,23 +892,36 @@ private struct ScheduledJobEditor: View {
         }
     }
 
-    private func loadCodexCatalog(forceReload: Bool = false) async {
-        codexCatalogLoadGeneration += 1
-        let generation = codexCatalogLoadGeneration
-        let catalog = await CodexModelCatalog.shared.catalog(
-            executableOverride: RubienPreferences.assistantCodexBinaryPath,
-            forceReload: forceReload
-        )
+    private func loadDiscoveredCatalog(forceReload: Bool = false) async {
+        catalogLoadGeneration += 1
+        let generation = catalogLoadGeneration
+        let loadingProvider = provider
+        let catalog: AgentModelCatalog
+        switch loadingProvider {
+        case .codex:
+            catalog = await CodexModelCatalog.shared.catalog(
+                executableOverride: RubienPreferences.assistantCodexBinaryPath,
+                forceReload: forceReload
+            )
+        case .antigravity:
+            // The cached catalog of the installed agy (no process beyond
+            // `agy --version`, no conversation).
+            catalog = await AntigravityProvider(
+                executableOverride: AgentProviderKind.antigravity.binaryPathOverride
+            ).availableModels() ?? .unavailable
+        case .claude, .unknown:
+            return
+        }
         guard !Task.isCancelled,
-              generation == codexCatalogLoadGeneration,
-              provider == .codex
+              generation == catalogLoadGeneration,
+              provider == loadingProvider
         else { return }
-        codexModels = catalog.visibleModels
-        codexCatalogAvailable = catalog.fetchedOK
-        codexCatalogLoaded = true
+        discoveredModels = catalog.visibleModels
+        catalogAvailable = catalog.fetchedOK
+        catalogLoaded = true
 
         guard provider == .codex, job == nil else { return }
-        if model.isEmpty, let first = codexModels.first {
+        if model.isEmpty, let first = discoveredModels.first {
             model = first.id
         }
         ensureEffortIsSupported()
@@ -899,15 +930,16 @@ private struct ScheduledJobEditor: View {
     private func selectModel(_ value: String) {
         guard value != model else { return }
         model = value
+        // Antigravity's thinking levels are not per-model; keep the pick.
         guard provider == .codex,
-              let selected = codexModels.first(where: { $0.id == value })
+              let selected = discoveredModels.first(where: { $0.id == value })
         else { return }
         effort = selected.defaultEffort ?? selected.efforts.first?.value ?? effort
     }
 
     private func ensureEffortIsSupported() {
         guard provider == .codex,
-              let selected = codexModels.first(where: { $0.id == model }),
+              let selected = discoveredModels.first(where: { $0.id == model }),
               !selected.efforts.isEmpty,
               !selected.efforts.contains(where: { $0.value == effort })
         else { return }
@@ -927,14 +959,15 @@ private struct ScheduledJobEditor: View {
         notificationAuthorizationStatus = settings.authorizationStatus
     }
 
-    private static func defaultModel(
-        for provider: ScheduledJobProvider,
-        codexModels: [CodexModelInfo] = []
-    ) -> String {
+    /// A new job's model: the provider's remembered default, else empty (the
+    /// runtime's own default; a Codex job then seeds the first discovered model
+    /// once the catalog loads).
+    private static func defaultModel(for provider: ScheduledJobProvider) -> String {
         switch provider {
         case .claude: RubienPreferences.assistantModel
-        case .codex: RubienPreferences.assistantCodexModel ?? codexModels.first?.id ?? ""
-        case .antigravity, .unknown: ""
+        case .codex: RubienPreferences.assistantCodexModel ?? ""
+        case .antigravity: RubienPreferences.assistantAntigravityModel ?? ""
+        case .unknown: ""
         }
     }
 
@@ -942,12 +975,31 @@ private struct ScheduledJobEditor: View {
         switch provider {
         case .claude: RubienPreferences.assistantEffort
         case .codex: RubienPreferences.assistantCodexEffort
-        case .antigravity, .unknown: ""
+        case .antigravity: RubienPreferences.assistantAntigravityEffort
+        case .unknown: ""
         }
     }
 }
 
 enum ScheduledJobEditorOptions {
+    /// The providers the editor offers: schedulable, and enabled in this app
+    /// (Antigravity only while its hidden gate is on).
+    static var offeredProviders: [ScheduledJobProvider] {
+        offeredProviders(isEnabled: { $0.isEnabled })
+    }
+
+    static func offeredProviders(isEnabled: (AgentProviderKind) -> Bool) -> [ScheduledJobProvider] {
+        ScheduledJobProvider.schedulableCases.filter { provider in
+            provider.agentProviderKind.map(isEnabled) ?? false
+        }
+    }
+
+    /// Whether the editor shows the web search toggle (Antigravity's web search
+    /// is always on).
+    static func showsWebSearchToggle(provider: ScheduledJobProvider) -> Bool {
+        provider.agentProviderKind?.descriptor.supportsWebToggle ?? true
+    }
+
     static func initialOverride(
         savedValue: String?,
         defaultValue: String,
@@ -967,10 +1019,11 @@ enum ScheduledJobEditorOptions {
 
     static func modelRows(
         provider: ScheduledJobProvider,
-        codexModels: [CodexModelInfo],
+        discoveredModels: [AgentModelInfo],
         current: String,
         catalogLoaded: Bool
     ) -> [(label: String, value: String)] {
+        let runtimeName: String
         switch provider {
         case .claude:
             var rows = AssistantModelOptions.models(for: .claude)
@@ -981,29 +1034,34 @@ enum ScheduledJobEditorOptions {
             }
             return rows
         case .codex:
-            var rows = AssistantModelOptions.codexModelRows(
-                models: codexModels,
-                pinned: current.isEmpty ? nil : current
-            ).map { (label: $0.label, value: $0.value ?? "") }
-            if current.isEmpty, !rows.isEmpty {
-                rows.insert((label: "Codex default", value: ""), at: 0)
-            }
-            if rows.isEmpty {
-                rows.append((
-                    label: catalogLoaded ? "Codex default" : "Loading Codex models…",
-                    value: ""
-                ))
-            }
-            return rows
-        case .antigravity, .unknown:
+            runtimeName = "this codex"
+        case .antigravity:
+            runtimeName = "Antigravity"
+        case .unknown:
             // Not schedulable: show only the saved value.
             return [(label: current.isEmpty ? "Provider default" : current, value: current)]
         }
+        let defaultLabel = "\(provider.displayName) default"
+        var rows = AssistantModelOptions.discoveredModelRows(
+            models: discoveredModels,
+            pinned: current.isEmpty ? nil : current,
+            runtimeName: runtimeName
+        ).map { (label: $0.label, value: $0.value ?? "") }
+        if current.isEmpty, !rows.isEmpty {
+            rows.insert((label: defaultLabel, value: ""), at: 0)
+        }
+        if rows.isEmpty {
+            rows.append((
+                label: catalogLoaded ? defaultLabel : "Loading \(provider.displayName) models…",
+                value: ""
+            ))
+        }
+        return rows
     }
 
     static func effortRows(
         provider: ScheduledJobProvider,
-        codexModels: [CodexModelInfo],
+        discoveredModels: [AgentModelInfo],
         model: String,
         current: String
     ) -> [(label: String, value: String)] {
@@ -1014,10 +1072,18 @@ enum ScheduledJobEditorOptions {
             rows = AssistantModelOptions.efforts(for: .claude)
             unavailableLabel = "not offered by this Claude"
         case .codex:
-            let governing = codexModels.first(where: { $0.id == model })
+            let governing = discoveredModels.first(where: { $0.id == model })
             rows = AssistantModelOptions.codexEffortRows(governing: governing)
             unavailableLabel = governing.map { "not offered by \($0.displayName)" } ?? "saved value"
-        case .antigravity, .unknown:
+        case .antigravity:
+            // Thinking levels are the same for every Antigravity model.
+            let discovered = discoveredModels.first(where: { $0.id == model })?.efforts
+                ?? discoveredModels.first?.efforts ?? []
+            rows = discovered.isEmpty
+                ? AssistantModelOptions.efforts(for: .antigravity)
+                : discovered.map { (label: $0.label, value: $0.value) }
+            unavailableLabel = "not offered by Antigravity"
+        case .unknown:
             return [(label: current.isEmpty ? "Provider default" : current, value: current)]
         }
         if current.isEmpty {
