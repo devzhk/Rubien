@@ -870,22 +870,26 @@ struct ChatSurfaceView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Set up assistant…") { showingProviderSetup = true }
+            // Setup is the way forward (install, sign in, pick a provider), so it
+            // carries the accent; Recheck is the secondary path after Terminal work.
+            HStack(spacing: 6) {
+                Button { showingProviderSetup = true } label: {
+                    Text("Set up assistant…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Capsule(style: .continuous).fill(Color.accentColor))
+                }
+                .buttonStyle(.plain)
+                Button("Recheck") {
+                    // An explicit Recheck after signing in through Terminal: Antigravity
+                    // learns sign-outs only from turns, so clear that state first.
+                    if session.providerKind == .antigravity { AntigravityAuthState.standard.markSignedIn() }
+                    Task { await session.recheckAvailability() }
+                }
                 .buttonStyle(SettingsActionButtonStyle())
-            Button {
-                // An explicit Recheck after signing in through Terminal: Antigravity
-                // learns sign-outs only from turns, so clear that state first.
-                if session.providerKind == .antigravity { AntigravityAuthState.standard.markSignedIn() }
-                Task { await session.recheckAvailability() }
-            } label: {
-                Text("Recheck")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(Capsule(style: .continuous).fill(Color.accentColor))
             }
-            .buttonStyle(.plain)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
