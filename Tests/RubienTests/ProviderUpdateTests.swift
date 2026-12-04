@@ -67,6 +67,71 @@ final class ProviderUpdateTests: XCTestCase {
         XCTAssertNil(ProviderReleaseClient.retryDate("nan", now: now))
     }
 
+    func testAntigravityReleaseSourceParsesBareGitHubTag() throws {
+        let source = ProviderReleaseSource.antigravityNative
+        XCTAssertEqual(source.url.absoluteString, "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest")
+        XCTAssertEqual(source.accept, "application/vnd.github+json")
+        XCTAssertNil(ProviderReleaseSource.codexNative.accept)
+        XCTAssertEqual(source.updateCommand, "agy update")
+        let release = #"{"tag_name":"1.5.24","name":"1.5.24","draft":false,"prerelease":false,"assets":[]}"#
+        XCTAssertEqual(try source.decode(Data(release.utf8)).rawValue, "1.5.24")
+        XCTAssertEqual(try source.decode(Data(#"{"tag_name":"1.5.23"}"#.utf8)).rawValue, "1.5.23")
+        for malformed in [#"{"tag_name":"v1.5.24"}"#, #"{"tag_name":"1.5"}"#, #"{"tag_name":"1.5.24-rc.1"}"#,
+                          #"{"tag_name":"1.5.24","prerelease":true}"#, #"{"tag_name":"1.5.24","draft":true}"#,
+                          #"{"tag_name":1524}"#, #"{"name":"1.5.24"}"#, #"["1.5.24"]"#,
+                          #"{"message":"Not Found","documentation_url":"https://docs.github.com"}"#,
+                          "<html>Error</html>", ""] {
+            XCTAssertThrowsError(try source.decode(Data(malformed.utf8)), malformed) { error in
+                guard case ProviderReleaseError.invalidMetadata = error else { return XCTFail("\(error)") }
+            }
+        }
+    }
+
+    func testAntigravityResponseValidationReadsGitHubRateLimits() throws {
+        let source = ProviderReleaseSource.antigravityNative
+        let now = Date(timeIntervalSince1970: 1_000)
+        func response(_ code: Int, _ headers: [String: String] = [:], url: URL? = nil) -> HTTPURLResponse {
+            HTTPURLResponse(url: url ?? source.url, statusCode: code, httpVersion: nil, headerFields: headers)!
+        }
+        func limit(_ response: HTTPURLResponse) -> Date? {
+            do {
+                try ProviderReleaseClient.validateResponse(response, source: source, now: now)
+            } catch ProviderReleaseError.rateLimited(let date) {
+                return date
+            } catch {}
+            return nil
+        }
+        XCTAssertNoThrow(try ProviderReleaseClient.validateResponse(response(200), source: source, now: now))
+        // Primary limit: an exhausted count with the reset time in epoch seconds.
+        XCTAssertEqual(limit(response(403, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "4600"])),
+                       Date(timeIntervalSince1970: 4600))
+        XCTAssertEqual(limit(response(429, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "2000"])),
+                       Date(timeIntervalSince1970: 2000))
+        XCTAssertEqual(limit(response(403, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "10"])), now,
+                       "A reset in the past waits no longer than now")
+        XCTAssertEqual(limit(response(403, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "99999999999"])),
+                       now.addingTimeInterval(7 * 86400))
+        // Secondary limits send Retry-After.
+        XCTAssertEqual(limit(response(403, ["Retry-After": "120"])), now.addingTimeInterval(120))
+        XCTAssertEqual(limit(response(429)), now.addingTimeInterval(60))
+        // A 403 that is not a rate limit, a redirect, or another URL is an ordinary failure.
+        for rejected in [response(403), response(403, ["X-RateLimit-Remaining": "12", "X-RateLimit-Reset": "4600"]),
+                         response(301, ["Location": "https://api.github.com/repositories/1/releases/latest"]), response(404),
+                         response(200, url: URL(string: "https://api.github.com/repos/other/antigravity-cli/releases/latest")!)] {
+            XCTAssertNil(limit(rejected))
+            XCTAssertThrowsError(try ProviderReleaseClient.validateResponse(rejected, source: source, now: now)) { error in
+                guard case ProviderReleaseError.unexpectedResponse = error else { return XCTFail("\(error)") }
+            }
+        }
+        // Other sources keep their behavior: a GitHub-style 403 is not a rate limit there.
+        XCTAssertThrowsError(try ProviderReleaseClient.validateResponse(
+            HTTPURLResponse(url: ProviderReleaseSource.codexNPM.url, statusCode: 403, httpVersion: nil,
+                            headerFields: ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "4600"])!,
+            source: .codexNPM, now: now)) { error in
+            guard case ProviderReleaseError.unexpectedResponse = error else { return XCTFail("\(error)") }
+        }
+    }
+
     func testScheduleBackoffManualRetryAndOptOut() {
         let now = Date()
         var record = ProviderUpdateRecord()
@@ -167,15 +232,18 @@ final class ProviderUpdateTests: XCTestCase {
 
     @MainActor
     func testNativeReleaseNoticesUseCachedResultsAndRespectLaterAndOptOut() async throws {
-        for provider: AgentProviderKind in [.codex, .claude] {
+        for provider in AgentProviderKind.allCases {
             let counter = ReleaseTestCounter()
-            let installed = provider == .claude ? "2.1.288" : "0.159.0"
-            let available = provider == .claude ? "2.1.289" : "0.160.0"
+            let (installed, available, next, source): (String, String, String, ProviderReleaseSource) = switch provider {
+            case .claude: ("2.1.288", "2.1.289", "2.1.290", .claudeNative)
+            case .codex: ("0.159.0", "0.160.0", "0.161.0", .codexNative)
+            case .antigravity: ("1.5.23", "1.5.24", "1.5.25", .antigravityNative)
+            }
             await counter.setVersion(available)
             let first = try model(counter: counter, hint: .native, installed: installed, provider: provider)
             await first.check()
             XCTAssertEqual(first.notice?.availableVersion, available)
-            XCTAssertEqual(first.notice?.source, provider == .claude ? .claudeNative : .codexNative)
+            XCTAssertEqual(first.notice?.source, source)
 
             let reopened = try model(counter: counter, hint: .native, installed: installed,
                                      createExecutable: false, provider: provider)
@@ -190,7 +258,7 @@ final class ProviderUpdateTests: XCTestCase {
             await deferred.check(manual: true)
             XCTAssertNil(deferred.notice)
             deferred.setAutomaticChecks(false)
-            await counter.setVersion(provider == .claude ? "2.1.290" : "0.161.0")
+            await counter.setVersion(next)
             await deferred.check(manual: true)
             XCTAssertTrue(deferred.record.snapshot?.hasNewerRelease == true)
             XCTAssertNil(deferred.notice)
@@ -326,6 +394,199 @@ final class ProviderUpdateTests: XCTestCase {
         XCTAssertNil(model.notice)
     }
 
+    func testEveryProviderHasABundledMarkIcon() {
+        for provider in AgentProviderKind.allCases {
+            let image = ProviderMarkIcon.image(for: provider)
+            XCTAssertNotNil(image, "missing \(ProviderMarkIcon.resourceName(for: provider)).png")
+            XCTAssertEqual(image?.size.width, image?.size.height, "\(provider) mark should be square")
+        }
+    }
+
+    // MARK: Antigravity setup, release, and gating facts
+
+    func testReleaseSourcesArePerProviderAndAntigravityIsNativeOnly() {
+        let hints: [ProviderInstallation.MethodHint] = [.native, .homebrew, .npm, .unknown, .selectedPath, .notInstalled, .inaccessible]
+        XCTAssertEqual(hints.map { ProviderReleaseSource.source(provider: .codex, hint: $0) },
+                       [.codexNative, .codexHomebrew, .codexNPM, nil, nil, nil, nil])
+        XCTAssertEqual(hints.map { ProviderReleaseSource.source(provider: .claude, hint: $0) },
+                       [.claudeNative, .claudeHomebrew, .claudeNPM, nil, nil, nil, nil])
+        XCTAssertEqual(hints.map { ProviderReleaseSource.source(provider: .antigravity, hint: $0) },
+                       [.antigravityNative, nil, nil, nil, nil, nil, nil])
+    }
+
+    func testAntigravitySetupFacts() throws {
+        let agy = AgentProviderKind.antigravity
+        XCTAssertEqual(agy.setupName, "Antigravity")
+        XCTAssertEqual(agy.setupBinary, "agy")
+        let installer = try XCTUnwrap(agy.nativeInstaller)
+        XCTAssertEqual(installer.url.absoluteString, "https://antigravity.google/cli/install.sh")
+        XCTAssertEqual(installer.shell, "/bin/bash")
+        XCTAssertEqual(installer.publishedShell, "bash")
+        XCTAssertEqual(installer.redirectHosts, ["antigravity.google"])
+        XCTAssertEqual(installer.verifiedRoot, ".local/bin")
+        XCTAssertEqual(agy.installerURL, installer.url)
+        XCTAssertEqual(agy.officialInstallCommand, "curl -fsSL https://antigravity.google/cli/install.sh | bash")
+        XCTAssertEqual(agy.setupDocumentationURL?.absoluteString, "https://antigravity.google/docs/getting-started")
+        XCTAssertNil(agy.loginArguments, "Sign-in goes through ACP in a later phase")
+        XCTAssertEqual(agy.setupCandidates(home: directory),
+                       [directory.appendingPathComponent(".local/bin/agy").path, "/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
+        let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .antigravity, directory: directory))
+        XCTAssertTrue(plan.displayedProcedure.hasSuffix("AGY_CLI_DISABLE_AUTO_UPDATE=true /bin/bash " + ProviderInstallerPlan.quote(plan.script.path)),
+                      plan.displayedProcedure)
+        XCTAssertTrue(plan.downloadArguments.contains("--proto-redir"))
+        XCTAssertEqual(plan.downloadArguments.last, "https://antigravity.google/cli/install.sh")
+        XCTAssertFalse(try XCTUnwrap(agy.installProcedure).contains("CODEX_NON_INTERACTIVE"))
+
+        // Rubien's own agy processes keep the background updater off; others are untouched.
+        XCTAssertEqual(ProviderSetupEnvironment.make(provider: .antigravity, host: [:])["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+        XCTAssertNil(ProviderSetupEnvironment.make(provider: .antigravity, host: [:])["CODEX_NON_INTERACTIVE"])
+        for other: AgentProviderKind in [.claude, .codex] {
+            XCTAssertNil(ProviderSetupEnvironment.make(provider: other, host: [:])["AGY_CLI_DISABLE_AUTO_UPDATE"])
+        }
+
+        // The official location reads as native; other locations do not.
+        XCTAssertEqual(ProviderInstallation.hint(for: directory.appendingPathComponent(".local/bin/agy").path), .native)
+        XCTAssertEqual(ProviderInstallation.hint(for: "/opt/homebrew/bin/agy"), .unknown)
+        XCTAssertEqual(ProviderInstallation.hint(for: directory.appendingPathComponent(".local/bin/agy-old").path), .unknown)
+
+        // Claude and Codex keep their published facts.
+        XCTAssertEqual(AgentProviderKind.claude.officialInstallCommand, "curl -fsSL https://claude.ai/install.sh | bash")
+        XCTAssertEqual(AgentProviderKind.codex.officialInstallCommand, "curl -fsSL https://chatgpt.com/codex/install.sh | sh")
+        XCTAssertEqual(AgentProviderKind.claude.loginArguments, ["auth", "login"])
+        XCTAssertEqual(AgentProviderKind.codex.loginArguments, ["login"])
+        XCTAssertEqual(AgentProviderKind.claude.nativeInstaller?.shell, "/bin/bash")
+        XCTAssertEqual(AgentProviderKind.codex.nativeInstaller?.shell, "/bin/sh")
+        XCTAssertEqual(AgentProviderKind.claude.nativeInstaller?.redirectHosts, ["claude.ai", "downloads.claude.ai"])
+        XCTAssertEqual(AgentProviderKind.codex.nativeInstaller?.redirectHosts, ["chatgpt.com", "releases.openai.com"])
+        XCTAssertEqual(AgentProviderKind.claude.nativeInstaller?.verifiedRoot, ".local/share/claude/versions")
+        XCTAssertEqual(AgentProviderKind.codex.nativeInstaller?.verifiedRoot, ".codex/packages/standalone")
+        XCTAssertEqual(AgentProviderKind.claude.setupCandidates(home: directory).first,
+                       directory.appendingPathComponent(".local/bin/claude").path)
+        XCTAssertEqual(AgentProviderKind.codex.setupCandidates(home: directory).first,
+                       directory.appendingPathComponent(".npm-global/bin/codex").path)
+        let procedure = try XCTUnwrap(AgentProviderKind.codex.installProcedure)
+        XCTAssertTrue(procedure.contains("CODEX_NON_INTERACTIVE=1 /bin/sh"))
+        let claudeProcedure = try XCTUnwrap(AgentProviderKind.claude.installProcedure)
+        XCTAssertTrue(claudeProcedure.contains("\n/bin/bash "), "Claude's script runs with no added environment")
+    }
+
+    /// Release checks, Update now, scheduled checks, notices, and quit-time cleanup
+    /// all iterate `managedInstallationProviders`: Antigravity is in it only while
+    /// its hidden gate is on.
+    @MainActor
+    func testAntigravityIsManagedOnlyWhileItsGateIsOn() {
+        XCTAssertEqual(AgentProviderKind.managedInstallationProviders(antigravityEnabled: false), [.codex, .claude])
+        XCTAssertEqual(AgentProviderKind.managedInstallationProviders(antigravityEnabled: true), [.codex, .claude, .antigravity])
+        let defaults = UserDefaults.standard
+        let key = RubienPreferences.assistantAntigravityEnabledKey
+        let saved = defaults.object(forKey: key)
+        defer { if let saved { defaults.set(saved, forKey: key) } else { defaults.removeObject(forKey: key) } }
+        defaults.removeObject(forKey: key)
+        XCTAssertEqual(AgentProviderKind.managedInstallationProviders, [.codex, .claude], "Default off: nothing is managed")
+        defaults.set(false, forKey: key)
+        XCTAssertFalse(AgentProviderKind.managedInstallationProviders.contains(.antigravity))
+        defaults.set(true, forKey: key)
+        XCTAssertEqual(AgentProviderKind.managedInstallationProviders, [.codex, .claude, .antigravity])
+    }
+
+    @MainActor
+    func testSharedModelsArePerProvider() {
+        for kind in AgentProviderKind.allCases {
+            XCTAssertEqual(ProviderUpdateModel.shared(kind).provider, kind)
+            XCTAssertEqual(ProviderUpdateActionModel.shared(kind).provider, kind)
+            XCTAssertEqual(ProviderSetupModel.shared(kind).provider, kind)
+        }
+        XCTAssertFalse(ProviderUpdateModel.shared(.antigravity) === ProviderUpdateModel.claude)
+        XCTAssertFalse(ProviderUpdateActionModel.shared(.antigravity) === ProviderUpdateActionModel.claude)
+        XCTAssertFalse(ProviderSetupModel.shared(.antigravity) === ProviderSetupModel.claude)
+    }
+
+    @MainActor
+    func testAntigravityReleaseCheckReadsGitHubOnlyForNativeInstall() async throws {
+        let counter = ReleaseTestCounter()
+        await counter.setVersion("1.5.24")
+        let native = try model(counter: counter, hint: .native, installed: "1.5.23", provider: .antigravity)
+        await native.check(manual: true)
+        XCTAssertEqual(native.record.snapshot?.source, .antigravityNative)
+        XCTAssertEqual(native.record.snapshot?.installedVersion, "1.5.23")
+        XCTAssertEqual(native.record.snapshot?.availableVersion, "1.5.24")
+        XCTAssertTrue(native.record.snapshot?.hasNewerRelease == true)
+        var calls = await counter.count
+        XCTAssertEqual(calls, 1)
+        for hint: ProviderInstallation.MethodHint in [.npm, .homebrew, .unknown] {
+            let model = try model(counter: counter, hint: hint, installed: "1.5.23", provider: .antigravity)
+            await model.check(manual: true)
+            XCTAssertNil(model.record.snapshot)
+            XCTAssertNil(model.notice)
+            XCTAssertEqual(model.detail, "Release checks are unavailable for this installation. See the provider’s official instructions.")
+        }
+        calls = await counter.count
+        XCTAssertEqual(calls, 1, "Only the official native install has a verified release source")
+    }
+
+    @MainActor
+    func testAntigravitySetupOffersInstallAndSignInThroughACP() async throws {
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("setup"))
+        let missing = ProviderSetupModel(provider: .antigravity, store: store, home: directory,
+            run: { _ in
+                XCTFail("Checking setup runs no command")
+                return ProviderCommandResult(exitCode: 1, timedOut: false, output: "", truncated: false)
+            },
+            discover: { _, _ in .init(state: .missing, path: nil, hint: .notInstalled, detail: nil) },
+            probe: { _, _ in XCTFail("A missing installation is not probed"); return .notFound(reason: "") })
+        await missing.refresh()
+        XCTAssertEqual(missing.installation?.canInstall, true)
+        XCTAssertTrue(missing.canInstall)
+        XCTAssertFalse(missing.canSignIn)
+        XCTAssertEqual(missing.loginCommand, "'agy'", "The Terminal fallback is interactive agy")
+
+        // Signing in runs ACP `authenticate` (never the login runner) in Rubien's home.
+        let antigravityHome = directory.appendingPathComponent("antigravity home")
+        let requests = LockedBox<[AntigravitySignInRequest]>([])
+        let signedOut = ProviderSetupModel(provider: .antigravity, store: store, home: directory,
+            run: { _ in
+                XCTFail("Antigravity has no login command to run")
+                return ProviderCommandResult(exitCode: 1, timedOut: false, output: "", truncated: false)
+            },
+            discover: { _, _ in .init(state: .found, path: "/fake/agy", hint: .unknown, detail: nil) },
+            probe: { _, _ in .installedButUnauthenticated(version: "1.5.23", path: "/fake/agy", reason: "Sign in") },
+            antigravityHome: antigravityHome,
+            antigravitySignIn: { request in requests.set(requests.get() + [request]) })
+        await signedOut.refresh()
+        XCTAssertTrue(signedOut.canSignIn)
+        XCTAssertEqual(signedOut.loginCommand, "'/fake/agy'")
+        signedOut.signIn()
+        XCTAssertEqual(signedOut.activity, .signingIn)
+        for _ in 0..<500 where signedOut.activity != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(signedOut.activity)
+        XCTAssertEqual(requests.get().map(\.executablePath), ["/fake/agy"])
+        XCTAssertEqual(requests.get().map(\.home), [antigravityHome])
+        XCTAssertEqual(store.read(provider: .antigravity, action: .login)?.succeeded, true)
+    }
+
+    /// The factory never hands Antigravity another backend's runtime: it gets a
+    /// stand-in that reports itself unavailable and fails any turn.
+    func testFactoryGivesAntigravityAnUnavailableProvider() async throws {
+        let provider = AssistantProviderFactory.make(.antigravity, contentChannel: nil)
+        XCTAssertEqual(provider.kind, .antigravity)
+        XCTAssertTrue(provider is UnavailableAgentProvider)
+        let availability = await provider.isAvailable()
+        XCTAssertFalse(availability.isInstalled)
+        XCTAssertFalse(availability.isReady)
+        XCTAssertEqual(availability.unavailableReason, AssistantProviderFactory.antigravityUnavailableReason)
+        var events = 0
+        do {
+            for try await _ in provider.send(turn: AgentTurnRequest(workspaceURL: directory, prompt: "hi")) { events += 1 }
+            XCTFail("An unavailable provider must not complete a turn")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError,
+                           .providerUnavailable(AssistantProviderFactory.antigravityUnavailableReason))
+        }
+        XCTAssertEqual(events, 0)
+        let catalog = await provider.availableModels()
+        XCTAssertNil(catalog)
+    }
+
     @MainActor
     private func model(counter: ReleaseTestCounter, clock: ProviderSetupTestClock = .init(),
                        hint: ProviderInstallation.MethodHint = .npm, installed: String = "0.153.4",
@@ -342,7 +603,8 @@ final class ProviderUpdateTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["RUBIEN_PROVIDER_UPDATE_LIVE"] == "1" else {
             throw XCTSkip("Opt in to read-only public release metadata checks")
         }
-        for source in [ProviderReleaseSource.codexNative, .claudeNative, .codexNPM, .claudeNPM, .codexHomebrew, .claudeHomebrew] {
+        for source in [ProviderReleaseSource.codexNative, .claudeNative, .codexNPM, .claudeNPM, .codexHomebrew, .claudeHomebrew,
+                       .antigravityNative] {
             let version = try await ProviderReleaseClient.fetch(source)
             print("Live release metadata \(source.rawValue): \(version.rawValue)")
         }

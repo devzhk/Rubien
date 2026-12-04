@@ -8,7 +8,16 @@ import RubienCore
 final class ProviderSetupModel: ObservableObject {
     static let claude = ProviderSetupModel(provider: .claude)
     static let codex = ProviderSetupModel(provider: .codex)
-    static func shared(_ provider: AgentProviderKind) -> ProviderSetupModel { provider == .codex ? codex : claude }
+    /// Antigravity's own model: the official installer, a version-only probe that
+    /// also reads the shared signed-out state, and sign-in through ACP `authenticate`.
+    static let antigravity = ProviderSetupModel(provider: .antigravity)
+    static func shared(_ provider: AgentProviderKind) -> ProviderSetupModel {
+        switch provider {
+        case .claude: claude
+        case .codex: codex
+        case .antigravity: antigravity
+        }
+    }
 
     enum Activity: Equatable {
         case checking, downloading, installing, verifying, signingIn, observing(String)
@@ -38,6 +47,10 @@ final class ProviderSetupModel: ObservableObject {
     private let environment: @Sendable (AgentProviderKind) -> [String: String]
     private let discover: @Sendable (AgentProviderKind, String?) async -> ProviderInstallation
     private let probe: @MainActor (AgentProviderKind, String?) async -> AgentAvailability
+    /// Rubien's Antigravity home: the sign-in's `--gemini-dir` and the key of the
+    /// signed-out state it shares with the chat engine.
+    private let antigravityHome: URL
+    private let antigravitySignIn: @Sendable (AntigravitySignInRequest) async throws -> Void
     private var task: Task<Void, Never>?
     /// The written, still-open login record, so quitting can finish it synchronously.
     private var pendingSignIn: ProviderSetupRecord?
@@ -55,8 +68,14 @@ final class ProviderSetupModel: ObservableObject {
          discover: @escaping @Sendable (AgentProviderKind, String?) async -> ProviderInstallation = {
              await ProviderInstallationDetector.discover(provider: $0, override: $1)
          },
-         probe: @escaping @MainActor (AgentProviderKind, String?) async -> AgentAvailability = ProviderSetupModel.probeAvailability) {
+         probe: @escaping @MainActor (AgentProviderKind, String?) async -> AgentAvailability = ProviderSetupModel.probeAvailability,
+         antigravityHome: URL = AntigravityHome.defaultURL,
+         antigravitySignIn: @escaping @Sendable (AntigravitySignInRequest) async throws -> Void = {
+             try await AntigravitySignIn.run($0)
+         }) {
         self.provider = provider
+        self.antigravityHome = antigravityHome
+        self.antigravitySignIn = antigravitySignIn
         self.store = store
         self.home = home
         self.run = run
@@ -66,17 +85,30 @@ final class ProviderSetupModel: ObservableObject {
         self.now = now
     }
 
-    var override: String? {
-        provider == .codex ? RubienPreferences.assistantCodexBinaryPath : RubienPreferences.assistantBinaryPath
-    }
+    var override: String? { provider.binaryPathOverride }
     var canCancel: Bool { activity == .downloading || activity == .signingIn }
-    var canInstall: Bool { activity == nil && installation?.canInstall == true }
+    var canInstall: Bool {
+        activity == nil && installation?.canInstall == true && provider.nativeInstaller != nil
+    }
     var canSignIn: Bool {
         activity == nil && installation?.state == .found && availability?.version != nil && availability?.isAuthenticated == false
+            && provider.hasSignInRoute
     }
-    var loginCommand: String {
-        let path = installation?.path ?? provider.setupBinary
-        return ProviderInstallerPlan.quote(path) + " " + provider.loginArguments.joined(separator: " ")
+    /// The Terminal sign-in command, or nil when Rubien has no sign-in route for
+    /// this provider. Antigravity's is interactive `agy` (choose Sign in with Google).
+    var loginCommand: String? {
+        guard provider.hasSignInRoute else { return nil }
+        let path = ProviderInstallerPlan.quote(installation?.path ?? provider.setupBinary)
+        guard let arguments = provider.loginArguments else { return path }
+        return path + " " + arguments.joined(separator: " ")
+    }
+
+    /// The user's explicit Recheck. Antigravity learns it is signed out only from
+    /// a failed turn, so a Recheck (after signing in through Terminal) clears that
+    /// state; the next turn detects a sign-out again.
+    func recheck() async {
+        if provider == .antigravity { AntigravityAuthState.forHome(antigravityHome).markSignedIn() }
+        await refresh()
     }
 
     /// Automatic activation checks reuse a fresh snapshot; explicit Recheck and
@@ -160,7 +192,11 @@ final class ProviderSetupModel: ObservableObject {
     /// provider cleanup is `ProviderUpdateTermination`, which holds termination while
     /// updates finish. They stay separate: a sign-in can simply be ended.
     static func endSignInsForTermination() {
-        for model in [claude, codex] { model.endSignInForTermination() }
+        // Every provider, not only the managed ones: a sign-in started before
+        // Antigravity's gate was turned off must still end.
+        for provider in AgentProviderKind.allCases {
+            shared(provider).endSignInForTermination()
+        }
     }
 
     func install() {
@@ -192,12 +228,15 @@ final class ProviderSetupModel: ObservableObject {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
                 defer { try? FileManager.default.removeItem(at: directory) }
-                let plan = ProviderInstallerPlan(provider: provider, directory: directory)
+                guard let plan = ProviderInstallerPlan(provider: provider, directory: directory) else {
+                    throw ProviderSetupError.command("Rubien cannot install \(provider.setupName). Use its official instructions.")
+                }
+                let nativeRoot = home.appendingPathComponent(plan.installer.verifiedRoot)
                 concreteProcedure = plan.displayedProcedure
                 let env = environment(provider)
                 record.stage = "Downloading"
                 record.scriptPath = plan.script.path
-                record.sourceURL = provider.installerURL.absoluteString
+                record.sourceURL = plan.installer.url.absoluteString
                 try store.write(record)
                 let download = try await run(.init(executable: "/usr/bin/curl", arguments: plan.downloadArguments,
                     environment: env, directory: directory, timeout: 65, inheritedLock: lock.descriptor))
@@ -216,7 +255,7 @@ final class ProviderSetupModel: ObservableObject {
                 try store.write(record)
                 activity = .installing
                 let token = generation
-                let result = try await run(.init(executable: provider.installerShell, arguments: [plan.script.path],
+                let result = try await run(.init(executable: plan.installer.shell, arguments: [plan.script.path],
                     environment: env, directory: directory, timeout: 15 * 60, inheritedLock: lock.descriptor,
                     onOutput: { [weak self] output in
                         Task { @MainActor in
@@ -236,7 +275,7 @@ final class ProviderSetupModel: ObservableObject {
                 let expected = home.appendingPathComponent(".local/bin/\(provider.setupBinary)").path
                 guard FileManager.default.isExecutableFile(atPath: expected),
                       let fingerprint = ProviderBinaryFingerprint.read(expected),
-                      fingerprint.target.hasPrefix(nativeRoot.path + "/") else { throw ProviderSetupError.verification }
+                      provider.isVerifiedNativeTarget(fingerprint.target, home: home) else { throw ProviderSetupError.verification }
                 let versionResult = try await run(.init(executable: expected, arguments: ["--version"],
                     environment: env, directory: directory, timeout: 10, inheritedLock: lock.descriptor))
                 guard versionResult.exitCode == 0, !versionResult.timedOut,
@@ -270,12 +309,9 @@ final class ProviderSetupModel: ObservableObject {
         await refresh(notice: message)
     }
 
-    private var nativeRoot: URL {
-        home.appendingPathComponent(provider == .codex ? ".codex/packages/standalone" : ".local/share/claude/versions")
-    }
-
     func signIn() {
         guard canSignIn, let path = installation?.path else { return }
+        let loginArguments = provider.loginArguments ?? []
         generation = UUID()
         activity = .signingIn
         message = nil
@@ -300,15 +336,26 @@ final class ProviderSetupModel: ObservableObject {
                     // Unlike an installer, the login gets no copy of the lock. It waits on the
                     // browser with no end of its own, so a copy would outlive Rubien and block
                     // sign-in everywhere. Rubien's own descriptor closes even if it crashes.
-                    let execute: @Sendable () async throws -> ProviderCommandResult = { [run, provider, home] in
-                        try await run(.init(executable: path, arguments: provider.loginArguments, environment: env,
+                    let execute: @Sendable () async throws -> ProviderCommandResult = { [run, home] in
+                        try await run(.init(executable: path, arguments: loginArguments, environment: env,
                             directory: home, timeout: 10 * 60, retainOutput: false))
                     }
                     let result: ProviderCommandResult
-                    if provider == .codex {
+                    switch provider {
+                    case .codex:
                         result = try await CodexProvider(executableOverride: override,
                             contentChannel: MCPContentChannel.resolveBundled(), shareAppServer: true).runSetupLogin(execute)
-                    } else { result = try await execute() }
+                    case .claude:
+                        result = try await execute()
+                    case .antigravity:
+                        // ACP `authenticate`: Antigravity opens the browser itself and
+                        // answers after its loopback callback. Like the logins above it
+                        // gets no copy of the lock, and cancelling (or quitting) kills
+                        // its process group during the cancel call.
+                        try await antigravitySignIn(AntigravitySignInRequest(executablePath: path, home: antigravityHome))
+                        AntigravityAuthState.forHome(antigravityHome).markSignedIn()
+                        result = ProviderCommandResult(exitCode: 0, timedOut: false, output: "", truncated: false)
+                    }
                     guard result.exitCode == 0, !result.timedOut else {
                         throw ProviderSetupError.command(result.timedOut
                             ? "Sign-in timed out. Try again or use the Terminal command."
@@ -375,10 +422,45 @@ final class ProviderSetupModel: ObservableObject {
               await AssistantExecutionOwnership.shared.prepareIfNeededAsync(database: database) else {
             return .notFound(reason: "Assistant execution is owned by another Rubien process, or the library is unavailable.")
         }
-        if provider == .codex {
+        switch provider {
+        case .codex:
             return await CodexProvider(executableOverride: override, contentChannel: MCPContentChannel.resolveBundled(), shareAppServer: true).isAvailable()
+        case .claude:
+            return await ClaudeCodeProvider(executableOverride: override).isAvailable()
+        case .antigravity:
+            return await versionOnlyAvailability(provider: provider, override: override,
+                                                 signedOut: { AntigravityAuthState.standard.isSignedOut })
         }
-        return await ClaudeCodeProvider(executableOverride: override).isAvailable()
+    }
+
+    /// Antigravity's availability is version-only (plan, Phase 2 item 4): resolve the
+    /// executable and read `--version`. Installed counts as signed in until a turn
+    /// reports otherwise (`signedOut`), and no probe spends the user's quota.
+    nonisolated static func versionOnlyAvailability(
+        provider: AgentProviderKind, override: String?, store: ProviderSetupStore = .standard,
+        signedOut: @Sendable () -> Bool = { false },
+        discover: @Sendable (AgentProviderKind, String?) async -> ProviderInstallation = {
+            await ProviderInstallationDetector.discover(provider: $0, override: $1)
+        },
+        version: @Sendable (AgentProviderKind, String) async -> String? = {
+            await ProviderUpdateModel.readVersion(provider: $0, path: $1)
+        }
+    ) async -> AgentAvailability {
+        if let maintenance = store.maintenanceAvailability(provider: provider) { return maintenance }
+        let found = await discover(provider, override)
+        guard found.state == .found, let path = found.path else {
+            return .notFound(reason: found.detail ?? "\(provider.setupName) is not installed. Install it or choose its executable.")
+        }
+        guard let version = await version(provider, path) else {
+            var availability = AgentAvailability.notFound(
+                reason: "\(provider.setupName) was found, but `\(provider.setupBinary) --version` did not answer. Recheck or choose another executable.")
+            availability.resolvedPath = path
+            return availability
+        }
+        if signedOut() {
+            return .installedButUnauthenticated(version: version, path: path, reason: AntigravityAuthState.signedOutReason)
+        }
+        return .installed(version: version, path: path)
     }
 }
 #endif

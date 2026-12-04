@@ -6,7 +6,17 @@ import Combine
 final class ProviderUpdateModel: ObservableObject {
     static let codex = ProviderUpdateModel(provider: .codex)
     static let claude = ProviderUpdateModel(provider: .claude)
-    static func shared(_ provider: AgentProviderKind) -> ProviderUpdateModel { provider == .codex ? codex : claude }
+    /// Antigravity's own model: a native install checks its public GitHub release.
+    /// Scheduled checks and notices reach it only through
+    /// `managedInstallationProviders`, so nothing runs while its gate is off.
+    static let antigravity = ProviderUpdateModel(provider: .antigravity)
+    static func shared(_ provider: AgentProviderKind) -> ProviderUpdateModel {
+        switch provider {
+        case .codex: codex
+        case .claude: claude
+        case .antigravity: antigravity
+        }
+    }
 
     let provider: AgentProviderKind
     @Published private(set) var isChecking = false
@@ -37,7 +47,7 @@ final class ProviderUpdateModel: ObservableObject {
          fetch: @escaping @Sendable (ProviderReleaseSource) async throws -> ProviderReleaseVersion = { try await ProviderReleaseClient.fetch($0) }) {
         self.provider = provider
         self.store = store
-        self.override = override ?? { provider == .codex ? RubienPreferences.assistantCodexBinaryPath : RubienPreferences.assistantBinaryPath }
+        self.override = override ?? { provider.binaryPathOverride }
         self.now = now
         self.jitter = jitter
         self.discover = discover

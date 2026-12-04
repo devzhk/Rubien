@@ -36,35 +36,39 @@ struct ProviderSetupCard: View {
             if let message = model.message {
                 Text(message).font(.caption).fixedSize(horizontal: false, vertical: true)
             }
-            if model.installation?.canInstall == true {
+            if model.installation?.canInstall == true,
+               let installCommand = model.provider.officialInstallCommand,
+               let procedure = model.provider.installProcedure {
                 Text("Installs the official CLI for your macOS account, shared with Terminal and other apps. Sign-in is a separate step.")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("Official terminal command").font(.caption.weight(.medium))
-                Text(model.provider.officialInstallCommand).font(.caption.monospaced())
+                Text(installCommand).font(.caption.monospaced())
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Install") { model.install() }.buttonStyle(.borderedProminent).disabled(!model.canInstall)
-                    Button("Copy command") { copy(model.provider.officialInstallCommand) }
-                    Link("Official instructions", destination: model.provider.setupDocumentationURL)
+                    Button("Copy command") { copy(installCommand) }
+                    if let documentation = model.provider.setupDocumentationURL {
+                        Link("Official instructions", destination: documentation)
+                    }
                 }
                 DisclosureGroup("What Rubien will run", isExpanded: $showingProcedure) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Rubien downloads the complete script, validates it, then runs it without a terminal. The temporary folder is created when you click Install.")
-                        Text(model.provider.installProcedure).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(procedure).font(.caption.monospaced()).textSelection(.enabled)
                     }.font(.caption).padding(.top, 4)
                 }
             }
-            if model.canSignIn || model.activity == .signingIn {
-                Text(model.loginCommand).font(.caption.monospaced()).textSelection(.enabled)
+            if model.canSignIn || model.activity == .signingIn, let loginCommand = model.loginCommand {
+                Text(loginCommand).font(.caption.monospaced()).textSelection(.enabled)
                 HStack {
                     Button("Sign in") { model.signIn() }.buttonStyle(.borderedProminent).disabled(!model.canSignIn)
-                    Button("Copy sign-in command") { copy(model.loginCommand) }
+                    Button("Copy sign-in command") { copy(loginCommand) }
                 }
-                Text("Uses your existing account. If a browser doesn’t open, cancel and run this command in Terminal, then recheck.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(signInHint).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Button("Recheck") { Task { await model.refresh() } }.disabled(model.activity != nil || updateAction.isRunning)
+                Button("Recheck") { Task { await model.recheck() } }.disabled(model.activity != nil || updateAction.isRunning)
                 Button("Choose executable…") { chooseExecutable() }.disabled(model.activity != nil || updateAction.isRunning)
                 if model.canCancel { Button("Cancel") { model.cancel() } }
             }
@@ -104,6 +108,21 @@ struct ProviderSetupCard: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refresh(force: false) }
         }
+        // A chat turn that finds Antigravity signed out (or a session that finds it
+        // signed in again) changes what this card should offer.
+        .onReceive(NotificationCenter.default.publisher(for: AntigravityAuthState.didChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+            if model.provider == .antigravity { Task { await model.refresh() } }
+        }
+    }
+
+    private var signInHint: String {
+        switch model.provider {
+        case .claude, .codex:
+            "Uses your existing account. If a browser doesn’t open, cancel and run this command in Terminal, then recheck."
+        case .antigravity:
+            "Signs in with Google in your browser. If a browser doesn’t open, cancel, run this command in Terminal, choose Sign in with Google, then recheck."
+        }
     }
 
     private var status: String {
@@ -122,8 +141,7 @@ struct ProviderSetupCard: View {
         NSPasteboard.general.setString(text, forType: .string)
     }
     private func setOverride(_ path: String?) {
-        if model.provider == .codex { RubienPreferences.assistantCodexBinaryPath = path }
-        else { RubienPreferences.assistantBinaryPath = path }
+        model.provider.binaryPathOverride = path
         selectedOverride = path ?? ""
         updateAction.invalidateSelection()
         ProviderUpdateModel.shared(model.provider).invalidateSelection()
@@ -142,16 +160,26 @@ struct ProviderSetupCard: View {
 
 struct AssistantSetupView: View {
     @Environment(\.dismiss) private var dismiss
+    /// Observed so the hidden gate shows or hides Antigravity's card at once.
+    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey) private var antigravityEnabled = false
+
+    private var providers: [AgentProviderKind] {
+        AgentProviderKind.managedInstallationProviders(antigravityEnabled: antigravityEnabled)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Set up your assistant").font(.title2.bold())
-            Text("Choose Codex or Claude Code. You can keep using your library without setting up an assistant.")
+            Text(antigravityEnabled
+                 ? "Choose Codex, Claude Code, or Antigravity. You can keep using your library without setting up an assistant."
+                 : "Choose Codex or Claude Code. You can keep using your library without setting up an assistant.")
                 .foregroundStyle(.secondary)
             ScrollView {
                 VStack(spacing: 16) {
-                    ProviderSetupCard(model: .codex)
-                    Divider()
-                    ProviderSetupCard(model: .claude)
+                    ForEach(Array(providers.enumerated()), id: \.element) { index, provider in
+                        if index > 0 { Divider() }
+                        ProviderSetupCard(model: .shared(provider))
+                    }
                 }
             }
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }

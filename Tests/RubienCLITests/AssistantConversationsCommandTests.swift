@@ -46,6 +46,31 @@ final class AssistantConversationsCommandTests: XCTestCase {
         XCTAssertNotEqual(try runCLI(["assistant-conversations", "list", "--attachment-id", id, "--reference-id", "1"]).exitCode, 0)
     }
 
+    func testProviderFilterAcceptsAntigravityAndListsAllProvidersInErrors() throws {
+        try skipIfBinaryMissing()
+        XCTAssertEqual(try runCLI(["assistant-conversations", "list"]).exitCode, 0)
+        let database = try AppDatabase(DatabaseQueue(path: testLibraryRoot.appendingPathComponent("library.sqlite").path))
+        let saved = try database.createAssistantConversation(.init(provider: .antigravity,
+            workspaceIdentityHash: "workspace", contextKind: .library))
+        _ = try database.createAssistantConversation(.init(provider: .codex,
+            workspaceIdentityHash: "workspace", contextKind: .library))
+
+        let result = try runCLI(["assistant-conversations", "list", "--provider", "antigravity"])
+        XCTAssertEqual(result.exitCode, 0, result.stderr)
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [[String: Any]])
+        XCTAssertEqual(rows.count, 1)
+        let conversation = try XCTUnwrap(rows.first?["conversation"] as? [String: Any])
+        XCTAssertEqual(conversation["id"] as? String, saved.id)
+        XCTAssertEqual(conversation["provider"] as? String, "antigravity")
+
+        let invalid = try runCLI(["assistant-conversations", "list", "--provider", "gemini"])
+        XCTAssertNotEqual(invalid.exitCode, 0)
+        XCTAssertEqual(
+            try object(invalid.stderr)["error"] as? String,
+            "Invalid provider 'gemini'. Use claude, codex, or antigravity."
+        )
+    }
+
     func testListGetDeleteAndClearContracts() throws {
         try skipIfBinaryMissing()
         XCTAssertEqual(try runCLI(["assistant-conversations", "list"]).exitCode, 0)

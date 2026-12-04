@@ -1105,7 +1105,16 @@ rubien-cli jobs delete <job-id>
 
 `--weekdays` accepts comma-separated weekday names (`mon` through `sun`) or
 `daily`, `weekdays`, and `weekends`. `--time` is a local 24-hour wall-clock time
-in `HH:mm` form. Providers are `claude` and `codex`. Creation also supports
+in `HH:mm` form. Providers are `claude`, `codex`, and `antigravity`; any other
+value is `Invalid provider '<value>'. Use claude, codex, or antigravity.` The CLI
+accepts `antigravity` even while the app keeps that provider hidden; a run
+whose provider the app cannot start ends `failed` with `providerUnavailable`.
+Antigravity jobs always have web search on (their `webAccess` value is stored
+but not applied). An Antigravity run fails closed with `launchFailed` if
+Rubien's Antigravity home has MCP servers, plugins, or hooks of its own, and
+fails with `providerFailed` (or `permissionDenied` after a denied tool) if the
+agent reaches a tool Rubien doesn't allow; the run's transcript names the tool.
+Creation also supports
 `--model`, `--effort`, `--paused`, `--no-web-access`, and `--no-notify`.
 `jobs update` accepts the same definition fields; boolean values use explicit
 `true`/`false` options (`--enabled`, `--web-access`, and
@@ -1146,7 +1155,8 @@ rubien-cli assistant-conversations clear --before 2026-07-01T00:00:00Z --confirm
 rubien-cli assistant-conversations clear --confirm
 ```
 
-`list` accepts `--provider claude|codex`, `--reference-id`, `--attachment-id`, `--search`, and a
+`list` accepts `--provider claude|codex|antigravity` (anything else fails with
+`Invalid provider '<value>'. Use claude, codex, or antigravity.`), `--reference-id`, `--attachment-id`, `--search`, and a
 positive `--limit` (default 50). It returns conversation metadata, a bounded
 preview, and turn count. `--attachment-id` takes an attachment UUID and cannot be
 combined with `--reference-id`. Attachment-reader conversations have

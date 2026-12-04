@@ -2,7 +2,7 @@
 import Foundation
 
 struct ProviderMaintenancePlan: Sendable, Equatable {
-    enum Method: String, Sendable { case npm, codexNative, claudeNative }
+    enum Method: String, Sendable { case npm, codexNative, claudeNative, antigravityNative }
     let provider: AgentProviderKind
     let method: Method
     let launcher: String
@@ -28,6 +28,46 @@ struct ProviderMaintenancePlan: Sendable, Equatable {
             && ProviderBinaryFingerprint.read(executable) == executableFingerprint
             && (packageManager.map { ProviderBinaryFingerprint.read($0) == packageManagerFingerprint } ?? true)
     }
+
+    /// Classifies a finished update from its exit status and the version read back
+    /// afterwards (already checked to be a release no older than `previousVersion`).
+    /// The read-back comes first, so a failure reports what is installed now: an
+    /// Antigravity update can fail because another updater won the race.
+    func outcome(exitCode: Int32?, timedOut: Bool, installed: ProviderReleaseVersion) -> ProviderUpdateOutcome {
+        let raw = installed.rawValue
+        guard let previous = ProviderReleaseVersion(previousVersion) else {
+            return .failed(ProviderSetupError.verification.localizedDescription)
+        }
+        // Claude's and Antigravity's updaters pick their own release; the other
+        // methods install the version Rubien requested.
+        let updaterChoosesRelease = method == .claudeNative || method == .antigravityNative
+        if installed > previous, !updaterChoosesRelease,
+           let target = ProviderReleaseVersion(targetVersion), installed < target {
+            return .failed("The updater installed \(raw), which is older than the requested release. Recheck before retrying.")
+        }
+        guard exitCode == 0, !timedOut else {
+            if method == .antigravityNative, !timedOut {
+                return .failed("Antigravity’s updater reported a failure, possibly because another update was running. Installed version: \(raw). Recheck before retrying.")
+            }
+            return .failed("The updater did not finish successfully. Installed version: \(raw). Recheck before retrying.")
+        }
+        guard installed > previous else {
+            if method == .antigravityNative {
+                return .alreadyCurrent("Antigravity reports it is already up to date (\(raw)). Its updater may not offer \(targetVersion) yet.")
+            }
+            return .alreadyCurrent("No update applied. Installed: \(raw). The provider may be following a different channel or policy.")
+        }
+        return .updated("Updated to \(raw). New conversations will use this version.")
+    }
+}
+
+/// The reported result of a finished update run. Both non-failure cases carry the
+/// status line shown to the user.
+enum ProviderUpdateOutcome: Equatable, Sendable {
+    case updated(String)
+    /// The updater exited cleanly but the installed version did not change.
+    case alreadyCurrent(String)
+    case failed(String)
 }
 
 enum ProviderMaintenancePlanner {
@@ -57,8 +97,14 @@ enum ProviderMaintenancePlanner {
                 .first { FileManager.default.isExecutableFile(atPath: $0) }
         }
         if installation.hint == .npm {
-            guard provider == .codex else {
+            let package: String
+            switch provider {
+            case .codex:
+                package = "@openai/codex"
+            case .claude:
                 throw ProviderMutationError.unsupported("Claude Code manages its own npm updates and version policy. Use its official update command for this installation.")
+            case .antigravity:
+                throw ProviderMutationError.unsupported("Rubien cannot update \(provider.setupName) through npm.")
             }
             guard let root = ProviderUsageCoordinator.packageRoot(path), root.contains("/lib/node_modules/"),
                   let npm = executable("npm"), let node = executable("node"),
@@ -66,7 +112,6 @@ enum ProviderMaintenancePlanner {
                   let nodeFingerprint = ProviderBinaryFingerprint.read(node) else {
                 throw ProviderMutationError.unsupported("Could not identify the npm and Node installation used by this executable.")
             }
-            let package = provider == .codex ? "@openai/codex" : "@anthropic-ai/claude-code"
             let packageRoot = URL(fileURLWithPath: root)
             let prefix = packageRoot.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
             let metadata = try json(at: packageRoot.appendingPathComponent("package.json"))
@@ -100,21 +145,42 @@ enum ProviderMaintenancePlanner {
                 targetVersion: target.rawValue, arguments: args, environment: env)
         }
         if installation.hint == .native {
-            if provider == .claude {
+            let nativeRoot: String
+            switch provider {
+            case .claude:
                 for key in ["DISABLE_UPDATES", "DISABLE_AUTOUPDATER"] {
                     env[key] = ProcessInfo.processInfo.environment[key]
                 }
                 if let disabled = env["DISABLE_UPDATES"], ["1", "true", "yes"].contains(disabled.lowercased()) {
                     throw ProviderMutationError.unsupported("Claude Code updates are disabled by your environment policy.")
                 }
+                nativeRoot = ".local/share/claude"
+            case .codex:
+                nativeRoot = ".codex/packages/standalone"
+            case .antigravity:
+                // The installer's directory: `agy update` replaces the binary there
+                // and keeps the old one beside it as `agy.<n>.old`.
+                nativeRoot = ".local/bin"
             }
             let launcher = home.appendingPathComponent(".local/bin/" + provider.setupBinary).path
             guard path == launcher else {
                 throw ProviderMutationError.unsupported("This is a custom native launcher. Use the provider’s update instructions.")
             }
-            let root = home.appendingPathComponent(provider == .codex ? ".codex/packages/standalone" : ".local/share/claude").path
+            let root = home.appendingPathComponent(nativeRoot).path
             guard fingerprint.target.hasPrefix(root + "/"), FileManager.default.isWritableFile(atPath: root) else {
                 throw ProviderMutationError.unsupported("The native installation owner could not be verified.")
+            }
+            if provider == .antigravity {
+                guard provider.isVerifiedNativeTarget(fingerprint.target, home: home) else {
+                    throw ProviderMutationError.unsupported("The native installation owner could not be verified.")
+                }
+                // Exactly `agy update`: it takes no flags (it rejects --gemini-dir),
+                // needs no terminal, and coordinates through the updater lock in
+                // ~/.gemini with any `agy` the user runs. Its updater picks the release.
+                return .init(provider: provider, method: .antigravityNative, launcher: path, root: root,
+                    fingerprint: fingerprint, executable: path, executableFingerprint: fingerprint,
+                    packageManager: nil, packageManagerFingerprint: nil, previousVersion: previous.rawValue,
+                    targetVersion: target.rawValue, arguments: ["update"], environment: env)
             }
             if provider == .codex {
                 let current = URL(fileURLWithPath: root + "/current").resolvingSymlinksInPath().path

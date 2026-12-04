@@ -25,6 +25,26 @@ struct AgentBackendDescriptor {
     let defaultEffort: String
     /// Whether the backend has a user-selectable OS sandbox (Codex only).
     let supportsSandbox: Bool
+    /// Whether the model list comes from the installed runtime (Codex, Antigravity)
+    /// rather than the static `models` above (Claude). A discovering backend also
+    /// remembers the user's last model/effort pick as the default for the next
+    /// conversation, because there is no curated static default to fall back to.
+    let discoversModels: Bool
+    /// Whether web access can be turned off per conversation. Antigravity's
+    /// `search_web` cannot be gated, so its web access is always on.
+    let supportsWebToggle: Bool
+    /// Whether the "use connected apps, plugins, and MCP tools" opt-in is honored.
+    let supportsUserTools: Bool
+    /// Whether changing the model of a conversation that already has content
+    /// starts a fresh conversation (Codex: the model is thread-scoped), instead of
+    /// applying to the next turn of the same one (Claude, Antigravity).
+    let modelChangeStartsNewConversation: Bool
+    /// Whether the discovered catalog can only be learned from a real
+    /// conversation (Antigravity: models arrive in `session/new`'s
+    /// `configOptions`, and opening a session just to list them would persist an
+    /// empty conversation). The controller re-reads such a catalog once a turn
+    /// reports its resolved model.
+    let learnsModelsFromConversations: Bool
 }
 
 extension AgentProviderKind {
@@ -46,7 +66,12 @@ extension AgentProviderKind {
                           ("xHigh", "xhigh"), ("Max", "max")],
                 defaultModel: "opus",
                 defaultEffort: "high",
-                supportsSandbox: false)
+                supportsSandbox: false,
+                discoversModels: false,
+                supportsWebToggle: true,
+                supportsUserTools: true,
+                modelChangeStartsNewConversation: false,
+                learnsModelsFromConversations: false)
         case .codex:
             return AgentBackendDescriptor(
                 displayName: "Codex",
@@ -54,7 +79,31 @@ extension AgentProviderKind {
                 efforts: [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("xHigh", "xhigh")],
                 defaultModel: nil,
                 defaultEffort: "medium",
-                supportsSandbox: true)
+                supportsSandbox: true,
+                discoversModels: true,
+                supportsWebToggle: true,
+                supportsUserTools: true,
+                modelChangeStartsNewConversation: true,
+                learnsModelsFromConversations: false)
+        case .antigravity:
+            // Models come from ACP `configOptions` (discovered, like Codex) but
+            // switch live through `session/set_config_option` (like Claude).
+            // Thinking levels per agy 1.5.23; the runtime labels `xhigh` "Extra".
+            // Web is always on, the user's own Antigravity home is never loaded
+            // (user tools unsupported), and `agy --sandbox` is not an OS sandbox
+            // with Codex's semantics, so none of those controls apply.
+            return AgentBackendDescriptor(
+                displayName: "Antigravity",
+                models: [],
+                efforts: [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Extra", "xhigh")],
+                defaultModel: nil,
+                defaultEffort: "medium",
+                supportsSandbox: false,
+                discoversModels: true,
+                supportsWebToggle: false,
+                supportsUserTools: false,
+                modelChangeStartsNewConversation: false,
+                learnsModelsFromConversations: true)
         }
     }
 
@@ -127,11 +176,19 @@ enum AssistantModelOptions {
     static func codexModelRows(
         models: [CodexModelInfo], pinned: String?
     ) -> [(label: String, value: String?)] {
+        discoveredModelRows(models: models, pinned: pinned, runtimeName: "this codex")
+    }
+
+    /// The same rows for any discovering backend; `runtimeName` names the
+    /// runtime in the "not offered" suffix ("this codex", "Antigravity").
+    static func discoveredModelRows(
+        models: [AgentModelInfo], pinned: String?, runtimeName: String
+    ) -> [(label: String, value: String?)] {
         var rows: [(label: String, value: String?)] = models.map {
             (label: $0.displayName, value: Optional($0.id))
         }
         if let pinned, !models.contains(where: { $0.id == pinned }) {
-            let label = models.isEmpty ? pinned : "\(pinned) — not offered by this codex"
+            let label = models.isEmpty ? pinned : "\(pinned) — not offered by \(runtimeName)"
             rows.append((label: label, value: pinned))
         }
         return rows
@@ -145,14 +202,25 @@ enum AssistantModelOptions {
     static func codexEffortRows(
         governing: CodexModelInfo?, includingCurrent current: String? = nil
     ) -> [(label: String, value: String)] {
+        discoveredEffortRows(kind: .codex, governing: governing, includingCurrent: current)
+    }
+
+    /// The same rows for any discovering backend: the governing model's own
+    /// levels, else `kind`'s descriptor list, plus an unlisted `current` (labelled
+    /// from the descriptor when it knows the value, as Antigravity's "Extra").
+    static func discoveredEffortRows(
+        kind: AgentProviderKind, governing: AgentModelInfo?, includingCurrent current: String? = nil
+    ) -> [(label: String, value: String)] {
         var rows: [(label: String, value: String)]
         if let efforts = governing?.efforts, !efforts.isEmpty {
             rows = efforts.map { (label: $0.label, value: $0.value) }
         } else {
-            rows = AgentProviderKind.codex.descriptor.efforts
+            rows = kind.descriptor.efforts
         }
         if let current, !current.isEmpty, !rows.contains(where: { $0.value == current }) {
-            rows.append((label: CodexEffortInfo.label(for: current), value: current))
+            let label = kind.descriptor.efforts.first { $0.value == current }?.label
+                ?? AgentEffortInfo.label(for: current)
+            rows.append((label: label, value: current))
         }
         return rows
     }

@@ -246,7 +246,7 @@ final class ProviderSetupTests: XCTestCase {
     }
 
     func testDownloadRejectsUntrustedRedirectsAndNonScript() throws {
-        let plan = ProviderInstallerPlan(provider: .codex, directory: directory)
+        let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .codex, directory: directory))
         try "#!/bin/sh\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
         try "HTTP/2 302\r\nLocation: https://example.com/payload\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try plan.validateDownload())
@@ -417,7 +417,7 @@ final class ProviderSetupTests: XCTestCase {
                 let executable = request.executable
                 await calls.record(executable)
                 if executable == "/usr/bin/curl" {
-                    let plan = ProviderInstallerPlan(provider: .codex, directory: request.directory)
+                    let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .codex, directory: request.directory))
                     try "#!/bin/sh\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
                     try "HTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
                 } else if executable == "/bin/sh" {
@@ -625,6 +625,384 @@ final class ProviderSetupTests: XCTestCase {
         let refreshedCalls = await calls.all()
         XCTAssertEqual(refreshedCalls.count, 2)
         await provider.shutdownAndWaitForTesting()
+    }
+
+    // MARK: Antigravity
+
+    func testAntigravityDownloadAcceptsOnlyItsOwnHost() throws {
+        let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .antigravity, directory: directory))
+        try "#!/bin/bash\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
+        try "HTTP/2 200\r\ncontent-type: application/x-sh\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try plan.inspectDownload().sourceURL.absoluteString, "https://antigravity.google/cli/install.sh")
+        try "HTTP/2 302\r\nLocation: /cli/install-v2.sh\r\nHTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try plan.inspectDownload().sourceURL.absoluteString, "https://antigravity.google/cli/install-v2.sh")
+        // The script's own release host is never a redirect target for the script itself.
+        for location in ["https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/install.sh",
+                         "https://example.com/install.sh", "http://antigravity.google/cli/install.sh",
+                         "https://user@antigravity.google/cli/install.sh", "https://claude.ai/install.sh"] {
+            try "HTTP/2 302\r\nLocation: \(location)\r\nHTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try plan.validateDownload(), location)
+        }
+    }
+
+    @MainActor
+    func testSuccessfulFakeAntigravityInstallVerifiesRegularFileAndVersion() async throws {
+        let calls = SetupCallRecorder()
+        let home = directory!
+        let binary = home.appendingPathComponent(".local/bin/agy")
+        let store = ProviderSetupStore(root: home.appendingPathComponent("state"))
+        let environment = ProviderSetupEnvironment.make(provider: .antigravity, host: ["HOME": home.path])
+        let model = ProviderSetupModel(provider: .antigravity, store: store, home: home,
+            run: { request in
+                XCTAssertEqual(request.environment["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+                let executable = request.executable
+                await calls.record(executable)
+                if executable == "/usr/bin/curl" {
+                    let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .antigravity, directory: request.directory))
+                    XCTAssertEqual(request.arguments, plan.downloadArguments)
+                    try "#!/bin/bash\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
+                    try "HTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+                } else if executable == "/bin/bash" {
+                    try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data("fake agy".utf8).write(to: binary)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+                } else {
+                    XCTAssertEqual(request.arguments, ["--version"], "Verification runs exactly agy --version")
+                }
+                return ProviderCommandResult(exitCode: 0, timedOut: false, output: "1.5.24", truncated: false)
+            }, environment: { _ in environment }, discover: { _, _ in
+                let exists = FileManager.default.fileExists(atPath: binary.path)
+                return .init(state: exists ? .found : .missing, path: exists ? binary.path : nil,
+                             hint: exists ? .native : .notInstalled, detail: nil)
+            }, probe: { _, _ in .installed(version: "1.5.24", path: binary.path) })
+        await model.refresh()
+        XCTAssertTrue(model.canInstall)
+        model.install()
+        try await waitUntilIdle(model)
+        let record = try XCTUnwrap(store.read(provider: .antigravity))
+        XCTAssertTrue(record.succeeded, model.message ?? "")
+        XCTAssertEqual(record.version, "1.5.24")
+        XCTAssertEqual(record.path, binary.path)
+        XCTAssertEqual(record.fingerprint?.target, binary.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.root.appendingPathComponent("antigravity-receipt.json").path))
+        XCTAssertEqual(model.availability?.isReady, true)
+        XCTAssertFalse(model.canSignIn)
+        let executed = await calls.all()
+        XCTAssertEqual(executed, ["/usr/bin/curl", "/bin/bash", binary.path])
+    }
+
+    @MainActor
+    func testAntigravityInstallRejectsLinkedLauncherBeforeVersionCheck() async throws {
+        let calls = SetupCallRecorder()
+        let home = directory!
+        let binary = home.appendingPathComponent(".local/bin/agy")
+        let elsewhere = home.appendingPathComponent(".local/bin/agy-real")
+        let store = ProviderSetupStore(root: home.appendingPathComponent("state"))
+        let model = ProviderSetupModel(provider: .antigravity, store: store, home: home,
+            run: { request in
+                await calls.record(request.executable)
+                if request.executable == "/usr/bin/curl" {
+                    let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .antigravity, directory: request.directory))
+                    try "#!/bin/bash\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
+                    try "HTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+                } else if request.executable == "/bin/bash" {
+                    try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data("fake agy".utf8).write(to: elsewhere)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: elsewhere.path)
+                    try FileManager.default.createSymbolicLink(at: binary, withDestinationURL: elsewhere)
+                }
+                return ProviderCommandResult(exitCode: 0, timedOut: false, output: "1.5.24", truncated: false)
+            }, environment: { _ in ["HOME": home.path] }, discover: { _, _ in
+                let exists = FileManager.default.fileExists(atPath: binary.path)
+                return .init(state: exists ? .found : .missing, path: exists ? binary.path : nil, hint: .unknown, detail: nil)
+            }, probe: { _, _ in .installed(version: "1.5.24", path: binary.path) })
+        await model.refresh(); model.install(); try await waitUntilIdle(model)
+        XCTAssertEqual(store.read(provider: .antigravity)?.succeeded, false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.root.appendingPathComponent("antigravity-receipt.json").path))
+        let executed = await calls.all()
+        XCTAssertEqual(executed, ["/usr/bin/curl", "/bin/bash"], "An unverified launcher is never run")
+        XCTAssertFalse(AgentProviderKind.antigravity.isVerifiedNativeTarget(elsewhere.path, home: home))
+        XCTAssertFalse(AgentProviderKind.antigravity.isVerifiedNativeTarget(binary.path, home: home),
+                       "A link at the launcher path is not the installer's regular file")
+    }
+
+    func testAntigravityAvailabilityIsVersionOnly() async throws {
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("state"))
+        let path = "/fake/.local/bin/agy"
+        let found = ProviderInstallation(state: .found, path: path, hint: .native, detail: nil)
+        let ready = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in found }, version: { provider, probed in
+                XCTAssertEqual(provider, .antigravity)
+                XCTAssertEqual(probed, path)
+                return "1.5.24"
+            })
+        XCTAssertEqual(ready, .installed(version: "1.5.24", path: path))
+        XCTAssertTrue(ready.isReady, "Installed counts as signed in until a turn reports otherwise")
+
+        let missing = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in .init(state: .missing, path: nil, hint: .notInstalled, detail: nil) },
+            version: { _, _ in XCTFail("Nothing to probe"); return nil })
+        XCTAssertFalse(missing.isInstalled)
+        XCTAssertNotNil(missing.unavailableReason)
+
+        let silent = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in found }, version: { _, _ in nil })
+        XCTAssertFalse(silent.isInstalled)
+        XCTAssertEqual(silent.resolvedPath, path)
+        XCTAssertTrue(silent.unavailableReason?.contains("agy --version") == true)
+
+        var lock: ProviderSetupLock? = try XCTUnwrap(store.acquire(provider: .antigravity))
+        let busy = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in XCTFail("A running setup is reported without probing"); return found },
+            version: { _, _ in nil })
+        XCTAssertTrue(busy.setupInProgress)
+        withExtendedLifetime(lock) {}
+        lock = nil
+
+        // End to end through the default helpers, against a stand-in executable.
+        let cli = directory.appendingPathComponent("agy")
+        try "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.5.24; else exit 9; fi\n".write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let live = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: cli.path, store: store)
+        XCTAssertEqual(live.version, "1.5.24")
+        XCTAssertEqual(live.resolvedPath, cli.path)
+        XCTAssertTrue(live.isReady)
+    }
+
+    // MARK: Antigravity sign-in (ACP `authenticate` against Fixtures/fake-agy-acp.py)
+
+    /// `agy --version` prints a bare version line (agy 1.5.23, run once with
+    /// `AGY_CLI_DISABLE_AUTO_UPDATE=true`); both version parsers accept it.
+    func testAntigravityVersionOutputParses() {
+        XCTAssertEqual(ProviderSetupModel.version(from: "1.5.23\n"), "1.5.23")
+        XCTAssertEqual(AgentBinaryProbe.parseVersionString("1.5.23\n"), "1.5.23")
+    }
+
+    func testAntigravitySignInAuthenticatesWithGoogleInRubiensHome() async throws {
+        let home = try antigravityHome()
+        try writeFakeAgyConfig(["authenticate": ["delayMs": 300]], home: home)
+        let spawned = LockedBox<pid_t>(0)
+        let started = Date()
+        try await AntigravitySignIn.run(signInRequest(home: home, spawned: spawned))
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.3, "Waits for the browser step")
+        XCTAssertEqual(try fakeAgyRequests(home: home).map(\.method), ["initialize", "authenticate"])
+        XCTAssertEqual(try fakeAgyRequests(home: home).last?.params["methodId"] as? String, "oauth-personal")
+        let argv = try XCTUnwrap(try JSONSerialization.jsonObject(
+            with: Data(contentsOf: home.appendingPathComponent("fake-agy-argv.json"))) as? [String: Any])
+        XCTAssertEqual(argv["argv"] as? [String], ["acp", "--gemini-dir", home.path])
+        XCTAssertEqual((argv["env"] as? [String: Any])?["AGY_CLI_DISABLE_AUTO_UPDATE"] as? String, "true")
+        XCTAssertTrue(processIsGone(spawned.get()), "The sign-in process is closed once it answers")
+    }
+
+    func testAntigravitySignInFailureIsReported() async throws {
+        let home = try antigravityHome()
+        try writeFakeAgyConfig(["authenticate": ["error": ["code": -32603, "message": "browser closed"]]], home: home)
+        let spawned = LockedBox<pid_t>(0)
+        do {
+            try await AntigravitySignIn.run(signInRequest(home: home, spawned: spawned))
+            XCTFail("A rejected sign-in must throw")
+        } catch let error as AntigravitySignInError {
+            XCTAssertEqual(error, .rejected("browser closed"))
+            XCTAssertTrue(error.localizedDescription.contains("run agy in Terminal, choose Sign in with Google, then recheck"))
+        }
+        XCTAssertTrue(processIsGone(spawned.get()))
+    }
+
+    func testAntigravitySignInWithoutGoogleMethodFailsClearly() async throws {
+        let home = try antigravityHome()
+        try writeFakeAgyConfig(["authMethods": [["id": "gemini-api-key", "name": "Use an API key"]]], home: home)
+        let spawned = LockedBox<pid_t>(0)
+        do {
+            try await AntigravitySignIn.run(signInRequest(home: home, spawned: spawned))
+            XCTFail("Sign-in without oauth-personal must throw")
+        } catch let error as AntigravitySignInError {
+            XCTAssertEqual(error, .googleSignInUnavailable)
+            XCTAssertTrue(error.localizedDescription.contains("doesn’t offer Google sign-in"))
+        }
+        XCTAssertEqual(try fakeAgyRequests(home: home).map(\.method), ["initialize"], "Never calls authenticate")
+        XCTAssertTrue(processIsGone(spawned.get()))
+    }
+
+    func testCancellingAntigravitySignInKillsTheProcess() async throws {
+        let home = try antigravityHome()
+        try writeFakeAgyConfig(["authenticate": ["hang": true]], home: home)
+        let spawned = LockedBox<pid_t>(0)
+        let request = try signInRequest(home: home, spawned: spawned)
+        let signIn = Task { try await AntigravitySignIn.run(request) }
+        try await waitForFakeAgyRequest("authenticate", home: home)
+        let pid = spawned.get()
+        XCTAssertEqual(kill(pid, 0), 0, "Waiting on the browser")
+        signIn.cancel()
+        do {
+            try await signIn.value
+            XCTFail("A cancelled sign-in must throw")
+        } catch is CancellationError {}
+        XCTAssertTrue(processIsGone(pid), "Cancel kills and reaps agy")
+    }
+
+    @MainActor
+    func testAntigravitySignInClearsTheSharedSignedOutStateAndRechecks() async throws {
+        let home = try antigravityHome()
+        let path = try fakeAgyExecutable()
+        try writeFakeAgyConfig(["authenticate": ["delayMs": 200]], home: home)
+        let auth = AntigravityAuthState.forHome(home)
+        let (model, store) = antigravityModel(home: home, path: path)
+        await model.refresh()
+        XCTAssertTrue(model.availability?.isReady == true, "Installed counts as signed in")
+        XCTAssertFalse(model.canSignIn)
+
+        auth.markSignedOut()  // as a chat turn that got -32000 does
+        await model.refresh()
+        XCTAssertEqual(model.availability?.isAuthenticated, false)
+        XCTAssertEqual(model.availability?.unavailableReason, AntigravityAuthState.signedOutReason)
+        XCTAssertTrue(model.canSignIn)
+        XCTAssertEqual(model.loginCommand, ProviderInstallerPlan.quote(path), "The Terminal fallback is interactive agy")
+
+        model.signIn()
+        XCTAssertEqual(model.activity, .signingIn)
+        XCTAssertTrue(model.canCancel)
+        try await waitUntilIdle(model)
+        XCTAssertNil(model.message)
+        XCTAssertFalse(auth.isSignedOut)
+        XCTAssertTrue(model.availability?.isReady == true)
+        let record = try XCTUnwrap(store.read(provider: .antigravity, action: .login))
+        XCTAssertTrue(record.finished)
+        XCTAssertTrue(record.succeeded)
+        XCTAssertEqual(try fakeAgyRequests(home: home).map(\.method), ["initialize", "authenticate"])
+    }
+
+    @MainActor
+    func testAntigravitySignInFailureKeepsSignedOutAndShowsTheTerminalRoute() async throws {
+        let home = try antigravityHome()
+        let path = try fakeAgyExecutable()
+        try writeFakeAgyConfig(["authenticate": ["error": ["code": -32603, "message": "browser closed"]]], home: home)
+        let auth = AntigravityAuthState.forHome(home)
+        auth.markSignedOut()
+        let (model, store) = antigravityModel(home: home, path: path)
+        await model.refresh()
+        model.signIn()
+        try await waitUntilIdle(model)
+        XCTAssertTrue(auth.isSignedOut)
+        XCTAssertTrue(model.message?.contains("run agy in Terminal, choose Sign in with Google, then recheck") == true)
+        XCTAssertEqual(store.read(provider: .antigravity, action: .login)?.succeeded, false)
+        XCTAssertTrue(model.canSignIn)
+
+        // The Terminal fallback: the user signs in there, then Recheck.
+        await model.recheck()
+        XCTAssertFalse(auth.isSignedOut)
+        XCTAssertTrue(model.availability?.isReady == true)
+    }
+
+    @MainActor
+    func testQuittingEndsAnAntigravitySignInAndKillsAgy() async throws {
+        let home = try antigravityHome()
+        let path = try fakeAgyExecutable()
+        try writeFakeAgyConfig(["authenticate": ["hang": true]], home: home)
+        AntigravityAuthState.forHome(home).markSignedOut()
+        let spawned = LockedBox<pid_t>(0)
+        let (model, store) = antigravityModel(home: home, path: path, spawned: spawned)
+        await model.refresh()
+        model.signIn()
+        try await waitForFakeAgyRequest("authenticate", home: home)
+        let pid = spawned.get()
+        XCTAssertEqual(kill(pid, 0), 0)
+
+        model.endSignInForTermination()
+        let ended = try XCTUnwrap(store.read(provider: .antigravity, action: .login))
+        XCTAssertTrue(ended.finished)
+        XCTAssertFalse(ended.succeeded)
+        XCTAssertEqual(ended.detail, ProviderSetupModel.signInEndedByQuit)
+        try await waitUntilIdle(model)
+        XCTAssertTrue(processIsGone(pid), "Quitting leaves no agy waiting on the browser")
+        XCTAssertEqual(store.read(provider: .antigravity, action: .login)?.detail, ProviderSetupModel.signInEndedByQuit)
+        XCTAssertTrue(AntigravityAuthState.forHome(home).isSignedOut)
+    }
+
+    func testAntigravityVersionOnlyAvailabilityReadsTheSignedOutState() async throws {
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("state"))
+        let path = "/fake/.local/bin/agy"
+        let signedOut = await ProviderSetupModel.versionOnlyAvailability(
+            provider: .antigravity, override: nil, store: store, signedOut: { true },
+            discover: { _, _ in .init(state: .found, path: path, hint: .native, detail: nil) },
+            version: { _, _ in "1.5.23" })
+        XCTAssertTrue(signedOut.isInstalled)
+        XCTAssertFalse(signedOut.isAuthenticated)
+        XCTAssertEqual(signedOut.version, "1.5.23")
+        XCTAssertEqual(signedOut.resolvedPath, path)
+    }
+
+    private var fakeAgyPath: String {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/fake-agy-acp.py").path
+    }
+
+    private func fakeAgyExecutable() throws -> String {
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeAgyPath)
+        return fakeAgyPath
+    }
+
+    /// A per-test Rubien Antigravity home, with a space like the real one.
+    private func antigravityHome() throws -> URL {
+        let home = directory.appendingPathComponent("Application Support/antigravity")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        return home
+    }
+
+    private func writeFakeAgyConfig(_ config: [String: Any], home: URL) throws {
+        try JSONSerialization.data(withJSONObject: config).write(to: home.appendingPathComponent("fake-agy.json"))
+    }
+
+    private func signInRequest(home: URL, spawned: LockedBox<pid_t>) throws -> AntigravitySignInRequest {
+        var request = AntigravitySignInRequest(executablePath: try fakeAgyExecutable(), home: home)
+        request.initializeTimeout = 10
+        request.onSpawn = { spawned.set($0) }
+        return request
+    }
+
+    @MainActor
+    private func antigravityModel(
+        home: URL, path: String, spawned: LockedBox<pid_t>? = nil
+    ) -> (ProviderSetupModel, ProviderSetupStore) {
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("state"))
+        let found = ProviderInstallation(state: .found, path: path, hint: .native, detail: nil)
+        let model = ProviderSetupModel(provider: .antigravity, store: store, home: directory,
+            discover: { _, _ in found },
+            probe: { provider, override in
+                await ProviderSetupModel.versionOnlyAvailability(
+                    provider: provider, override: override, store: store,
+                    signedOut: { AntigravityAuthState.forHome(home).isSignedOut },
+                    discover: { _, _ in found }, version: { _, _ in "1.5.23" })
+            },
+            antigravityHome: home,
+            antigravitySignIn: { request in
+                var request = request
+                request.onSpawn = { spawned?.set($0) }
+                try await AntigravitySignIn.run(request)
+            })
+        return (model, store)
+    }
+
+    private func fakeAgyRequests(home: URL) throws -> [(method: String, params: [String: Any])] {
+        let url = home.appendingPathComponent("fake-agy-log.jsonl")
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return try ACPProtocol.lines(in: String(contentsOf: url, encoding: .utf8)).compactMap { line in
+            let entry = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+            guard entry["kind"] as? String == "request", let method = entry["method"] as? String else { return nil }
+            return (method, entry["params"] as? [String: Any] ?? [:])
+        }
+    }
+
+    private func waitForFakeAgyRequest(_ method: String, home: URL) async throws {
+        for _ in 0..<500 {
+            if try fakeAgyRequests(home: home).contains(where: { $0.method == method }) { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("agy never received \(method)")
+    }
+
+    /// Gone and reaped (a zombie would still answer `kill(pid, 0)`).
+    private func processIsGone(_ pid: pid_t) -> Bool {
+        pid > 0 && kill(pid, 0) == -1 && errno == ESRCH
     }
 
     @MainActor

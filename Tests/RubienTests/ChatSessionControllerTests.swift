@@ -2034,6 +2034,9 @@ final class ChatSessionControllerTests: XCTestCase {
                                                      autoApprove: true, loadUserTools: true,
                                                      codexSandbox: .workspaceWrite,
                                                      promptOverride: "Use the switched-provider prompt.")
+            case .antigravity:
+                XCTFail("Antigravity is not used in this test")
+                return AssistantConversationDefaults(model: nil, effort: nil, webAccess: true, autoApprove: false)
             }
         }
         let controller = ChatSessionController(

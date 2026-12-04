@@ -73,6 +73,46 @@ final class JobsCommandTests: XCTestCase {
         XCTAssertTrue(invalid.stderr.contains("HH:mm"), invalid.stderr)
     }
 
+    func testAntigravityCanRunScheduledJobs() throws {
+        try skipIfBinaryMissing()
+        let createdAntigravity = try runCLI([
+            "jobs", "create",
+            "--name", "Antigravity digest",
+            "--prompt", "Find papers",
+            "--weekdays", "daily",
+            "--time", "08:00",
+            "--provider", "antigravity",
+        ])
+        XCTAssertEqual(createdAntigravity.exitCode, 0, createdAntigravity.stderr)
+        XCTAssertEqual(try object(createdAntigravity.stdout)["provider"] as? String, "antigravity")
+
+        let created = try runCLI([
+            "jobs", "create",
+            "--name", "Claude digest",
+            "--prompt", "Find papers",
+            "--weekdays", "daily",
+            "--time", "08:00",
+        ])
+        XCTAssertEqual(created.exitCode, 0, created.stderr)
+        let jobID = try XCTUnwrap(try object(created.stdout)["id"] as? String)
+        let update = try runCLI(["jobs", "update", jobID, "--provider", "Antigravity"])
+        XCTAssertEqual(update.exitCode, 0, update.stderr)
+        XCTAssertEqual(try object(update.stdout)["provider"] as? String, "antigravity")
+
+        let unknown = try runCLI(["jobs", "update", jobID, "--provider", "gemini"])
+        XCTAssertNotEqual(unknown.exitCode, 0)
+        XCTAssertTrue(
+            unknown.stderr.contains("Invalid provider 'gemini'. Use claude, codex, or antigravity."),
+            unknown.stderr
+        )
+
+        let listed = try runCLI(["jobs", "list"])
+        XCTAssertEqual(
+            Set(try array(listed.stdout).compactMap { $0["provider"] as? String }),
+            ["antigravity"]
+        )
+    }
+
     func testRunsExposeLocalTranscriptLifecycleFields() throws {
         try skipIfBinaryMissing()
         let created = try runCLI([

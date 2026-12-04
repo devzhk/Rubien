@@ -1,6 +1,7 @@
 #if os(macOS)
 import XCTest
 @testable import Rubien
+import RubienCore
 
 /// Locks in the per-backend descriptor guarantees (Phase 3b-3): the seed default is
 /// always a value the backend actually offers (so a fresh conversation never starts
@@ -44,8 +45,91 @@ final class AssistantModelOptionsTests: XCTestCase {
     func testDescriptorMetadata() {
         XCTAssertEqual(AgentProviderKind.claude.displayName, "Claude")
         XCTAssertEqual(AgentProviderKind.codex.displayName, "Codex")
+        XCTAssertEqual(AgentProviderKind.antigravity.displayName, "Antigravity")
         XCTAssertFalse(AgentProviderKind.claude.descriptor.supportsSandbox)
         XCTAssertTrue(AgentProviderKind.codex.descriptor.supportsSandbox)
+    }
+
+    /// Capabilities the controller and pickers read instead of `== .codex`
+    /// checks. Claude and Codex values match their pre-existing behavior.
+    func testDescriptorCapabilityFlagsForEveryBackend() {
+        let claude = AgentProviderKind.claude.descriptor
+        XCTAssertFalse(claude.discoversModels)
+        XCTAssertTrue(claude.supportsWebToggle)
+        XCTAssertTrue(claude.supportsUserTools)
+        XCTAssertFalse(claude.supportsSandbox)
+        XCTAssertFalse(claude.modelChangeStartsNewConversation)
+
+        let codex = AgentProviderKind.codex.descriptor
+        XCTAssertTrue(codex.discoversModels)
+        XCTAssertTrue(codex.supportsWebToggle)
+        XCTAssertTrue(codex.supportsUserTools)
+        XCTAssertTrue(codex.supportsSandbox)
+        XCTAssertTrue(codex.modelChangeStartsNewConversation)
+
+        let antigravity = AgentProviderKind.antigravity.descriptor
+        XCTAssertEqual(antigravity.displayName, "Antigravity")
+        XCTAssertTrue(antigravity.discoversModels)
+        XCTAssertFalse(antigravity.supportsWebToggle)
+        XCTAssertFalse(antigravity.supportsUserTools)
+        XCTAssertFalse(antigravity.supportsSandbox)
+        XCTAssertFalse(antigravity.modelChangeStartsNewConversation)
+
+        // Every backend answers each flag consistently with its model source.
+        for kind in AgentProviderKind.allCases {
+            let descriptor = kind.descriptor
+            XCTAssertEqual(descriptor.discoversModels, descriptor.models.isEmpty, kind.rawValue)
+            XCTAssertEqual(descriptor.discoversModels, descriptor.defaultModel == nil, kind.rawValue)
+            XCTAssertTrue(descriptor.efforts.contains { $0.value == descriptor.defaultEffort }, kind.rawValue)
+        }
+    }
+
+    func testAntigravityEffortsAndPassThroughNormalization() {
+        XCTAssertTrue(AssistantModelOptions.models(for: .antigravity).isEmpty)
+        XCTAssertNil(AssistantModelOptions.defaultModel(for: .antigravity))
+        XCTAssertEqual(AssistantModelOptions.efforts(for: .antigravity).map(\.label),
+                       ["Low", "Medium", "High", "Extra"])
+        XCTAssertEqual(AssistantModelOptions.efforts(for: .antigravity).map(\.value),
+                       ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(AssistantModelOptions.effortLabel(for: "xhigh", kind: .antigravity), "Extra")
+        XCTAssertEqual(AssistantModelOptions.normalizedModel("gemini-4-neon", for: .antigravity), "gemini-4-neon")
+        XCTAssertEqual(AssistantModelOptions.normalizedEffort("ultra", for: .antigravity), "ultra")
+    }
+
+    func testStoredProviderRoundTripsEveryBackend() {
+        for kind in AgentProviderKind.allCases {
+            XCTAssertEqual(AgentProviderKind(kind.storedProvider), kind)
+            XCTAssertEqual(kind.storedProvider.rawValue, kind.rawValue)
+        }
+        XCTAssertEqual(AgentProviderKind.antigravity.storedProvider, .antigravity)
+        XCTAssertNil(AgentProviderKind(AssistantProvider.unknown("future")))
+    }
+
+    /// The hidden gate keeps Antigravity out of pickers and from becoming the
+    /// default backend while it is off (the default).
+    func testAntigravityGateHidesItFromPickersAndDefaults() {
+        let defaults = UserDefaults.standard
+        let keys = [RubienPreferences.assistantAntigravityEnabledKey, RubienPreferences.assistantProviderKey]
+        let saved = keys.map { defaults.object(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, saved) {
+                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+            }
+        }
+
+        defaults.removeObject(forKey: RubienPreferences.assistantAntigravityEnabledKey)
+        XCTAssertFalse(RubienPreferences.assistantAntigravityEnabled)
+        XCTAssertFalse(AgentProviderKind.antigravity.isEnabled)
+        XCTAssertEqual(AgentProviderKind.enabledCases, [.claude, .codex])
+        defaults.set("antigravity", forKey: RubienPreferences.assistantProviderKey)
+        XCTAssertEqual(RubienPreferences.assistantProvider, .claude)
+        defaults.set("codex", forKey: RubienPreferences.assistantProviderKey)
+        XCTAssertEqual(RubienPreferences.assistantProvider, .codex)
+
+        RubienPreferences.assistantAntigravityEnabled = true
+        XCTAssertEqual(AgentProviderKind.enabledCases, [.claude, .codex, .antigravity])
+        RubienPreferences.assistantProvider = .antigravity
+        XCTAssertEqual(RubienPreferences.assistantProvider, .antigravity)
     }
 
     // MARK: Shared picker row builders (sidebar + Settings consume the same logic)
@@ -113,6 +197,73 @@ final class AssistantModelOptionsTests: XCTestCase {
         XCTAssertEqual(
             AssistantModelOptions.codexEffortRows(governing: terra, includingCurrent: nil).map(\.value),
             ["low", "ultra"])
+    }
+
+    // MARK: Antigravity pickers
+
+    private let neon = AgentModelInfo(
+        id: "gemini-4-neon", displayName: "Gemini 4 Neon", description: nil,
+        efforts: [AgentEffortInfo(value: "low", label: "Low", description: nil),
+                  AgentEffortInfo(value: "high", label: "High", description: nil)],
+        defaultEffort: nil, isDefault: true, hidden: false)
+
+    /// Thinking levels come from the governing discovered model, else the
+    /// descriptor's four (before the first conversation taught Rubien any), and
+    /// an unlisted current level keeps Antigravity's own label ("Extra").
+    func testAntigravityEffortRowsFollowTheCatalogElseTheDescriptor() {
+        let before = AssistantModelOptions.discoveredEffortRows(kind: .antigravity, governing: nil)
+        XCTAssertEqual(before.map(\.value), ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(before.last?.label, "Extra")
+
+        let learned = AssistantModelOptions.discoveredEffortRows(
+            kind: .antigravity, governing: neon, includingCurrent: "xhigh")
+        XCTAssertEqual(learned.map(\.value), ["low", "high", "xhigh"])
+        XCTAssertEqual(learned.last?.label, "Extra")
+        XCTAssertEqual(
+            AssistantModelOptions.discoveredEffortRows(kind: .antigravity, governing: neon, includingCurrent: "high")
+                .map(\.value),
+            ["low", "high"])
+        let future = AssistantModelOptions.discoveredEffortRows(
+            kind: .antigravity, governing: neon, includingCurrent: "ultra")
+        XCTAssertEqual(future.last?.label, "Ultra")
+    }
+
+    /// Empty before the first conversation (the menu then says models appear
+    /// after the first message); a stored pick stays selectable meanwhile.
+    func testAntigravityModelRowsAreDiscoveredOnly() {
+        XCTAssertTrue(AssistantModelOptions.discoveredModelRows(
+            models: [], pinned: nil, runtimeName: "Antigravity").isEmpty)
+        let pending = AssistantModelOptions.discoveredModelRows(
+            models: [], pinned: "gemini-4-carbon", runtimeName: "Antigravity")
+        XCTAssertEqual(pending.map(\.value), ["gemini-4-carbon"])
+        let learned = AssistantModelOptions.discoveredModelRows(
+            models: [neon], pinned: "gemini-4-carbon", runtimeName: "Antigravity")
+        XCTAssertEqual(learned.map(\.value), ["gemini-4-neon", "gemini-4-carbon"])
+        XCTAssertEqual(learned.last?.label, "gemini-4-carbon — not offered by Antigravity")
+    }
+
+    /// Pickers list Antigravity only while its gate is on, but keep a hidden
+    /// backend that is already selected so the selection always has a row.
+    func testPickerChoicesFollowTheGateAndKeepTheCurrentBackend() {
+        XCTAssertEqual(AgentProviderKind.enabledCases(antigravityEnabled: false), [.claude, .codex])
+        XCTAssertEqual(AgentProviderKind.enabledCases(antigravityEnabled: true), [.claude, .codex, .antigravity])
+        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: false, keeping: .codex), [.claude, .codex])
+        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: false, keeping: .antigravity),
+                       [.claude, .codex, .antigravity])
+        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: true, keeping: .claude),
+                       [.claude, .codex, .antigravity])
+        XCTAssertEqual(AgentProviderKind.managedInstallationProviders(antigravityEnabled: true),
+                       [.codex, .claude, .antigravity], "Setup lists every enabled provider")
+    }
+
+    /// Antigravity hides the web, user-tools, and sandbox controls.
+    func testAntigravityHidesWebUserToolsAndSandboxControls() {
+        let descriptor = AgentProviderKind.antigravity.descriptor
+        XCTAssertFalse(descriptor.supportsWebToggle)
+        XCTAssertFalse(descriptor.supportsUserTools)
+        XCTAssertFalse(descriptor.supportsSandbox)
+        XCTAssertTrue(descriptor.discoversModels)
+        XCTAssertTrue(descriptor.learnsModelsFromConversations)
     }
 }
 #endif

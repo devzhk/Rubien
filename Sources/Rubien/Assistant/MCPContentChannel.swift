@@ -58,6 +58,24 @@ struct MCPContentChannel: Sendable, Equatable {
         ]
     }
 
+    /// The Agent Client Protocol `mcpServers` entry (`session/new`, `/resume`,
+    /// `/load`): stdio transport with `env` as `[{name, value}]`, sorted by name
+    /// so the request is deterministic. Built from `serverConfiguration` so the
+    /// command, arguments, and environment (including `RUBIEN_APP_PRESENTATION`)
+    /// cannot drift from the other providers' registrations.
+    func acpServerEntry(readOnly: Bool) -> [String: Any] {
+        let configuration = serverConfiguration(readOnly: readOnly)
+        let environment = configuration["env"] as? [String: Any] ?? [:]
+        return [
+            "name": Self.serverName,
+            "command": configuration["command"] as? String ?? cliURL.path,
+            "args": configuration["args"] as? [String] ?? [],
+            "env": environment.keys.sorted().map { key -> [String: String] in
+                ["name": key, "value": environment[key].map { "\($0)" } ?? ""]
+            },
+        ]
+    }
+
     func configJSON(readOnly: Bool) -> [String: Any] {
         [
             "mcpServers": [

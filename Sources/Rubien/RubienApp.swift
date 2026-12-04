@@ -202,7 +202,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // Close the microphone and keep the dictated text before providers and
         // readers shut down.
         DictationController.shared.freezeAll()
-        return providerTermination.request(actions: [.codex, .claude]) {
+        return providerTermination.request(
+            actions: AgentProviderKind.managedInstallationProviders.map(ProviderUpdateActionModel.shared)
+        ) {
             sender.reply(toApplicationShouldTerminate: true)
         }
     }

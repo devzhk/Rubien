@@ -186,19 +186,27 @@ struct ProviderDownloadedScript: Equatable, Sendable {
 
 struct ProviderInstallerPlan: Sendable {
     let provider: AgentProviderKind
+    let installer: ProviderNativeInstaller
     let directory: URL
+    /// nil when Rubien has no managed installer for this provider.
+    init?(provider: AgentProviderKind, directory: URL) {
+        guard let installer = provider.nativeInstaller else { return nil }
+        self.provider = provider
+        self.installer = installer
+        self.directory = directory
+    }
     var script: URL { directory.appendingPathComponent("install.sh") }
     var headers: URL { directory.appendingPathComponent("headers.txt") }
     var downloadArguments: [String] {
         ["--disable", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "60",
          "--max-filesize", "2097152", "--max-redirs", "5", "--dump-header", headers.path,
-         "--output", script.path, provider.installerURL.absoluteString]
+         "--output", script.path, installer.url.absoluteString]
     }
     static func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'" }
     var displayedProcedure: String {
         "/usr/bin/curl " + downloadArguments.map(Self.quote).joined(separator: " ") + "\n"
-        + (provider == .codex ? "CODEX_NON_INTERACTIVE=1 " : "")
-        + provider.installerShell + " " + Self.quote(script.path)
+        + ProviderSetupEnvironment.providerEntries(provider).map { "\($0.key)=\($0.value) " }.joined()
+        + installer.shell + " " + Self.quote(script.path)
     }
     func validateDownload() throws -> String { try inspectDownload().hash }
     func inspectDownload() throws -> ProviderDownloadedScript {
@@ -211,8 +219,8 @@ struct ProviderInstallerPlan: Sendable {
         let headerSize = try FileManager.default.attributesOfItem(atPath: headers.path)[.size] as? NSNumber
         guard let headerSize, headerSize.intValue <= 128 * 1024 else { throw ProviderSetupError.download }
         let headerText = try String(contentsOf: headers, encoding: .utf8)
-        let allowed = provider == .codex ? ["chatgpt.com", "releases.openai.com"] : ["claude.ai", "downloads.claude.ai"]
-        var base = provider.installerURL
+        let allowed = installer.redirectHosts
+        var base = installer.url
         for line in headerText.components(separatedBy: .newlines) where line.lowercased().hasPrefix("location:") {
             let value = String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces)
             guard let url = URL(string: value, relativeTo: base)?.absoluteURL,

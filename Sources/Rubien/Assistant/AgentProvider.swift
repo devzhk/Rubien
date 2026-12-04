@@ -16,16 +16,27 @@ import CoreFoundation  // CFGetTypeID/CFBooleanGetTypeID: not re-exported by Fou
 
 /// Which coding-agent runtime a provider wraps. Per-backend static data (display
 /// name, model/effort lists, defaults, sandbox support) lives in ONE place —
-/// `AgentBackendDescriptor` (see `AssistantModelOptions.swift`) — so adding a
-/// backend is a single literal, not a new case across a dozen `switch` sites.
+/// `AgentBackendDescriptor` (see `AssistantModelOptions.swift`) — so a new
+/// backend's static data is a single literal.
+///
+/// Code that needs a per-provider answer should `switch` exhaustively (no
+/// `default:`), so adding a backend is a compile error at every decision site
+/// rather than a silent fall-through to Claude or Codex. Prefer an explicit
+/// list (or a descriptor capability) over `allCases` where only some backends
+/// participate.
 enum AgentProviderKind: String, Codable, Sendable, Equatable, CaseIterable {
     case claude
     case codex
+    /// Google Antigravity CLI (`agy`) over ACP. Identity only for now: there is
+    /// no provider implementation yet, and the app hides it behind a default-off
+    /// preference gate.
+    case antigravity
 
     var storedProvider: AssistantProvider {
         switch self {
         case .claude: .claude
         case .codex: .codex
+        case .antigravity: .antigravity
         }
     }
 
@@ -33,6 +44,7 @@ enum AgentProviderKind: String, Codable, Sendable, Equatable, CaseIterable {
         switch storedProvider {
         case .claude: self = .claude
         case .codex: self = .codex
+        case .antigravity: self = .antigravity
         case .unknown: return nil
         }
     }
@@ -543,6 +555,48 @@ enum ReferenceAttribution {
     }
 }
 
+// MARK: - Discovered model catalog (provider-neutral)
+
+/// One reasoning-effort level a discovered model supports (Codex
+/// `supportedReasoningEfforts`; Antigravity's `thought_level` options).
+struct AgentEffortInfo: Sendable, Equatable {
+    let value: String
+    let label: String
+    let description: String?
+
+    /// Display label for an effort slug, matching the static list's style
+    /// ("xhigh" → "xHigh"); unknown future tiers just capitalize.
+    static func label(for value: String) -> String {
+        value == "xhigh" ? "xHigh" : value.capitalized
+    }
+}
+
+/// One model a discovering runtime reports (Codex `model/list`, Antigravity
+/// `configOptions.model`). `isDefault` is cosmetic only — for Codex it is
+/// rollout-state volatile and does NOT reflect the user's `~/.codex` config.
+struct AgentModelInfo: Sendable, Equatable, Identifiable {
+    let id: String
+    let displayName: String
+    let description: String?
+    let efforts: [AgentEffortInfo]
+    let defaultEffort: String?
+    let isDefault: Bool
+    let hidden: Bool
+}
+
+/// A model-discovery outcome. Three provider-level states: `nil` (backend has no
+/// discovery — Claude), `fetchedOK == false` (discovery attempted, failed or not
+/// yet possible → degraded picker), `fetchedOK == true` (live list).
+struct AgentModelCatalog: Sendable, Equatable {
+    var models: [AgentModelInfo]
+    var fetchedOK: Bool
+
+    static let unavailable = AgentModelCatalog(models: [], fetchedOK: false)
+
+    /// The picker-facing list (`hidden` entries dropped).
+    var visibleModels: [AgentModelInfo] { models.filter { !$0.hidden } }
+}
+
 /// The engine a chat sidebar drives. Each sidebar owns a provider wrapper: Claude
 /// launches one subprocess per turn, while Codex wrappers multiplex independent
 /// conversations over an app-lifetime app-server. `AssistantTurnGate` serializes
@@ -622,7 +676,7 @@ protocol AgentProvider: Sendable {
     /// Three states (spec §4.3): `nil` — this backend has no discovery surface
     /// (Claude → static list); `.fetchedOK == false` — discovery attempted and
     /// failed (→ degraded picker); otherwise the live list. Never blocks a turn.
-    func availableModels() async -> CodexCatalog?
+    func availableModels() async -> AgentModelCatalog?
 }
 
 extension AgentProvider {
@@ -648,7 +702,7 @@ extension AgentProvider {
     ) async -> AgentSessionQueryResult {
         .completed([])
     }
-    func availableModels() async -> CodexCatalog? { nil }
+    func availableModels() async -> AgentModelCatalog? { nil }
 
     func sendEnvelopes(
         turn: AgentTurnRequest,
@@ -738,8 +792,12 @@ enum AgentProviderError: LocalizedError, Equatable, Sendable {
     /// A staged attachment vanished, became unreadable, or no longer has a
     /// provider-supported representation before the turn could start.
     case attachmentUnreadable(String)
-    /// Scheduled Codex could not enumerate and disable ambient MCP servers.
+    /// A scheduled run could not prove the provider's own configured tools are
+    /// off (Codex: ambient MCP servers it could not enumerate and disable;
+    /// Antigravity: MCP servers, plugins, or hooks in Rubien's Antigravity home).
     case isolationUnavailable
+    /// This build has no runtime for the selected backend.
+    case providerUnavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -750,7 +808,9 @@ enum AgentProviderError: LocalizedError, Equatable, Sendable {
         case .attachmentUnreadable(let name):
             return "The attachment \(name) could not be read before sending."
         case .isolationUnavailable:
-            return "Codex's configured tools could not be isolated for this scheduled run."
+            return "The assistant’s own configured tools could not be isolated for this scheduled run."
+        case .providerUnavailable(let reason):
+            return reason
         }
     }
 }

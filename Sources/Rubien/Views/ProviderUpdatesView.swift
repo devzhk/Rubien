@@ -29,6 +29,11 @@ struct ProviderUpdatesView: View {
                 if result.source == .codexNative || result.source == .claudeNative {
                     Text("The provider manages native updates. The latest release may differ from your selected channel or version policy.")
                         .font(.caption).foregroundStyle(.secondary)
+                } else if result.source == .antigravityNative {
+                    // agy updates itself only from its interactive CLI; `agy acp` and
+                    // Rubien's other agy processes never do (plan, decision 7).
+                    Text("Antigravity updates itself only while you use agy in Terminal. Rubien’s conversations never update it, so use Update now when a new release appears.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             } else if !model.isChecking, model.detail == nil, model.record.lastError == nil {
                 Text("Releases have not been checked yet.").font(.caption).foregroundStyle(.secondary)
@@ -118,7 +123,7 @@ struct ProviderUpdateInstructions: View {
                 if let plan = action.plan, action.canUpdate {
                     Text("This updates your shared \(model.provider.setupName) installation, also used by Terminal and other apps.")
                     Text("Rubien will run").font(.caption.weight(.semibold))
-                    Text(plan.method == .codexNative ? model.provider.installProcedure : plan.command)
+                    Text((plan.method == .codexNative ? model.provider.installProcedure : nil) ?? plan.command)
                         .font(.caption.monospaced()).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     if plan.needsUsageExclusion {
@@ -144,7 +149,9 @@ struct ProviderUpdateInstructions: View {
                 Text(path).font(.caption.monospaced()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Link("Official update instructions", destination: model.provider.setupDocumentationURL)
+            if let documentation = model.provider.setupDocumentationURL {
+                Link("Official update instructions", destination: documentation)
+            }
             Text(action.plan != nil
                  ? "Rubien refreshes the installed version and model list after updating."
                  : "After updating in Terminal, click Recheck in Assistant settings to refresh the installed version and model list.")
@@ -185,15 +192,18 @@ struct ProviderUpdateInstructions: View {
 /// An overlay leaves the window's toolbar and sidebar layout untouched.
 struct ProviderUpdateNotices: View {
     @ObservedObject private var codex = ProviderUpdateModel.codex
-    @ObservedObject private var claude = ProviderUpdateModel.claude
+    /// Observed so that turning Antigravity's gate off hides its notice at once;
+    /// `managedInstallationProviders` reads the same preference.
+    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey) private var antigravityEnabled = false
 
     var body: some View {
         VStack(alignment: .center, spacing: 10) {
             if showsVisualPreview {
                 ProviderUpdateNotice(model: codex, visualPreview: true)
             } else {
-                ProviderUpdateNotice(model: codex)
-                ProviderUpdateNotice(model: claude)
+                ForEach(AgentProviderKind.managedInstallationProviders(antigravityEnabled: antigravityEnabled), id: \.self) {
+                    ProviderUpdateNotice(model: .shared($0))
+                }
             }
         }
         .padding(12)
@@ -231,11 +241,7 @@ private struct ProviderUpdateNotice: View {
         if !previewDismissed, visualPreview || model.notice != nil || action.presentedPlan != nil {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor.mixedTowardWhite(by: 0.12))
-                        .saturation(0.60)
-                        .accessibilityHidden(true)
+                    ProviderMarkIcon(provider: model.provider)
                     Text(action.presentedPlan != nil && !visualPreview
                          ? "\(model.provider.setupName) update"
                          : "New \(model.provider.setupName) release available").font(.headline)
@@ -368,6 +374,53 @@ private struct ProviderUpdateButtonStyle: ButtonStyle {
             .onHover { hovered = $0 }
             .animation(.easeOut(duration: 0.12), value: hovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
+/// The provider's own mark (Claude spark, OpenAI blossom for Codex, Antigravity "A"),
+/// bundled in `Resources/ProviderIcon<Name>.png`. The monochrome blossom is drawn as a
+/// template so it follows the label color in light and dark mode. Falls back to a
+/// generic download symbol.
+struct ProviderMarkIcon: View {
+    let provider: AgentProviderKind
+    var size: CGFloat = 18
+
+    var body: some View {
+        Group {
+            if let image = Self.image(for: provider) {
+                Image(nsImage: image)
+                    .renderingMode(Self.isMonochrome(provider) ? .template : .original)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(.primary)
+            } else {
+                Image(systemName: "arrow.down.circle.fill")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(Color.accentColor.mixedTowardWhite(by: 0.12))
+                    .saturation(0.60)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private static let images: [AgentProviderKind: NSImage] = Dictionary(
+        uniqueKeysWithValues: AgentProviderKind.allCases.compactMap { provider in
+            Bundle.module.image(forResource: resourceName(for: provider)).map { (provider, $0) }
+        })
+
+    static func image(for provider: AgentProviderKind) -> NSImage? { images[provider] }
+
+    static func isMonochrome(_ provider: AgentProviderKind) -> Bool { provider == .codex }
+
+    static func resourceName(for provider: AgentProviderKind) -> String {
+        switch provider {
+        case .claude: "ProviderIconClaude"
+        case .codex: "ProviderIconCodex"
+        case .antigravity: "ProviderIconAntigravity"
+        }
     }
 }
 #endif

@@ -1496,7 +1496,7 @@ final class ChatSessionController: ObservableObject {
         seedCodexModelIfUnset()
         catalogFetchToken += 1
         codexModels = []
-        isLoadingCodexModels = kind == .codex
+        isLoadingCodexModels = kind.descriptor.discoversModels
         Task { await recheckAvailability() }
     }
 
@@ -2651,7 +2651,7 @@ final class ChatSessionController: ObservableObject {
         availabilityProbeToken += 1
         let token = availabilityProbeToken
         catalogFetchToken += 1
-        isLoadingCodexModels = providerKind == .codex
+        isLoadingCodexModels = providerKind.descriptor.discoversModels
         guard await prepareProviderAccessIfNeeded() else {
             guard token == availabilityProbeToken else { return }
             availability = .notFound(
@@ -2681,13 +2681,14 @@ final class ChatSessionController: ObservableObject {
         return codexModels.first { $0.id == id }
     }
 
-    /// Kick (or re-kick) the model-catalog fetch for the live backend. Codex only —
-    /// for Claude this clears the list. Never blocks a turn (spec §4.1); a result
-    /// arriving after a provider switch is dropped by the token.
+    /// Kick (or re-kick) the model-catalog fetch for the live backend. Discovering
+    /// backends only (Codex, Antigravity) — for Claude this clears the list. Never
+    /// blocks a turn (spec §4.1); a result arriving after a provider switch is
+    /// dropped by the token.
     func refreshCodexCatalog() {
         catalogFetchToken += 1
         let token = catalogFetchToken
-        guard providerKind == .codex else {
+        guard providerKind.descriptor.discoversModels else {
             codexModels = []
             isLoadingCodexModels = false
             return
@@ -2737,25 +2738,51 @@ final class ChatSessionController: ObservableObject {
     /// and is NOT remembered here (its default lives in Settings). An explicit pick
     /// snaps effort to the model's own default when the catalog knows it (spec §3);
     /// a nil id (transient pre-seed / programmatic only) leaves effort alone.
+    ///
+    /// Both behaviors are descriptor capabilities, not backend checks:
+    /// `modelChangeStartsNewConversation` (Codex) and `discoversModels`, which
+    /// decides whether a pick is remembered (Codex, Antigravity).
     func selectModel(_ id: String?) {
         guard id != modelOverride else { return }
-        if providerKind == .codex, hasMessages {
+        let descriptor = providerKind.descriptor
+        if descriptor.modelChangeStartsNewConversation, hasMessages {
             guard !isStagingAttachments, !hasAttachmentRehomeFailure else { return }
-            RubienPreferences.assistantCodexModel = id  // remember the pick as the default
+            rememberDefaultModel(id)
             resetConversationState(attachments: .preserveAndRehome)
             liveSessionID = nil
             modelOverride = id
             snapEffortToModelDefault(id)
             beginFreshRubienConversation()
             hasMessages = true
-            renderNotice("_New conversation — Codex applies a model change to a fresh conversation._")
+            renderNotice("_New conversation — \(descriptor.displayName) applies a model change to a fresh conversation._")
             return
         }
-        if providerKind == .codex {
-            RubienPreferences.assistantCodexModel = id  // remember the pick as the default
-        }
+        rememberDefaultModel(id)
         modelOverride = id
         snapEffortToModelDefault(id)
+    }
+
+    /// A discovering backend remembers each model pick as its default for the
+    /// next conversation; a static-list backend (Claude) keeps its default in
+    /// Settings only.
+    private func rememberDefaultModel(_ id: String?) {
+        guard providerKind.descriptor.discoversModels else { return }
+        switch providerKind {
+        case .claude: break
+        case .codex: RubienPreferences.assistantCodexModel = id
+        case .antigravity: RubienPreferences.assistantAntigravityModel = id
+        }
+    }
+
+    /// The effort counterpart of `rememberDefaultModel`. An empty string is the
+    /// pref's unset fallback, so a nil pick is fine.
+    private func rememberDefaultEffort(_ value: String?) {
+        guard providerKind.descriptor.discoversModels else { return }
+        switch providerKind {
+        case .claude: break
+        case .codex: RubienPreferences.assistantCodexEffort = value ?? ""
+        case .antigravity: RubienPreferences.assistantAntigravityEffort = value ?? ""
+        }
     }
 
     /// The effort picker's setter. Sets the conversation's effort and, on Codex,
@@ -2766,9 +2793,7 @@ final class ChatSessionController: ObservableObject {
     /// (effort rides per-turn).
     func selectEffort(_ value: String?) {
         effortOverride = value
-        if providerKind == .codex {
-            RubienPreferences.assistantCodexEffort = value ?? ""
-        }
+        rememberDefaultEffort(value)
     }
 
     /// Seed a fresh/never-picked Codex conversation onto a concrete model (the first
@@ -2779,7 +2804,8 @@ final class ChatSessionController: ObservableObject {
     /// so the "New conversation" button doesn't drop a never-picked user to a blank
     /// picker (spec §4.6).
     private func seedCodexModelIfUnset() {
-        guard providerKind == .codex, modelOverride == nil, let first = codexModels.first else { return }
+        guard providerKind.descriptor.discoversModels, modelOverride == nil,
+              let first = codexModels.first else { return }
         modelOverride = first.id
         if effortOverride == nil { effortOverride = first.defaultEffort }
     }
@@ -2788,7 +2814,7 @@ final class ChatSessionController: ObservableObject {
     /// the catalog knows it (spec §3); an unknown model or a nil id (transient
     /// pre-seed / programmatic) leaves the effort alone.
     private func snapEffortToModelDefault(_ id: String?) {
-        guard providerKind == .codex, let id,
+        guard providerKind.descriptor.discoversModels, let id,
               let model = codexModels.first(where: { $0.id == id }),
               let defaultEffort = model.defaultEffort else { return }
         effortOverride = defaultEffort
@@ -2801,7 +2827,7 @@ final class ChatSessionController: ObservableObject {
     /// (e.g. `ultra`) must not ride into one that lacks it. No-op for Claude, an
     /// unknown/absent governing model, or a model advertising no efforts.
     private func ensureEffortSupported() {
-        guard providerKind == .codex,
+        guard providerKind.descriptor.discoversModels,
               let governing = governingCodexModel,
               !governing.efforts.isEmpty,
               let current = effortOverride,
@@ -2947,6 +2973,11 @@ final class ChatSessionController: ObservableObject {
             recordAssistantActivityStartIfNeeded()
         case .modelResolved(let model):
             resolvedModel = model
+            // A backend that learns its catalog from conversations (Antigravity)
+            // has one cached once a session reported it; pick it up the first time.
+            if providerKind.descriptor.learnsModelsFromConversations, codexModels.isEmpty {
+                refreshCodexCatalog()
+            }
             ensureEffortSupported()  // the governing model is now known — snap a stale effort
         case .assistantDelta(let text):
             streamingAssistantText += text

@@ -482,12 +482,17 @@ enum RubienPreferences {
     // default directly.
 
     /// The default coding-agent backend for a new conversation. Unknown raw ⇒ Claude.
+    /// A stored backend that is currently hidden (Antigravity with its gate off)
+    /// also reads as Claude, so no surface starts a hidden provider by default.
     static let assistantProviderKey = "Rubien.assistant.provider"
 
     static var assistantProvider: AgentProviderKind {
         get {
             let raw = UserDefaults.standard.string(forKey: assistantProviderKey)
-            return raw.flatMap(AgentProviderKind.init(rawValue:)) ?? .claude
+            guard let kind = raw.flatMap(AgentProviderKind.init(rawValue:)), kind.isEnabled else {
+                return .claude
+            }
+            return kind
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: assistantProviderKey) }
     }
@@ -558,6 +563,68 @@ enum RubienPreferences {
         }
     }
 
+    // MARK: - Antigravity (hidden until its provider is complete)
+    //
+    // `assistantAntigravityEnabled` is a hidden, default-off gate with no UI.
+    // While it is off, Antigravity is absent from the provider pickers, Settings,
+    // setup/update UI, and scheduled-job choices. Like every static here it is not
+    // observable: views read it when they build, and no live toggling is needed.
+
+    static let assistantAntigravityEnabledKey = "Rubien.assistant.antigravity.enabled"
+
+    static var assistantAntigravityEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: assistantAntigravityEnabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: assistantAntigravityEnabledKey) }
+    }
+
+    /// Default Antigravity model for new conversations — RAW, like Codex: the
+    /// models are discovered, so a stored value is the user's remembered last pick
+    /// and nil means "let the runtime choose".
+    static let assistantAntigravityModelKey = "Rubien.assistant.antigravity.model"
+
+    static var assistantAntigravityModel: String? {
+        get {
+            let raw = UserDefaults.standard.string(forKey: assistantAntigravityModelKey) ?? ""
+            return raw.isEmpty ? nil : raw
+        }
+        set {
+            if let value = newValue, !value.isEmpty {
+                UserDefaults.standard.set(value, forKey: assistantAntigravityModelKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: assistantAntigravityModelKey)
+            }
+        }
+    }
+
+    /// Default Antigravity thinking level for new conversations — RAW except the
+    /// unset fallback, the descriptor's default.
+    static let assistantAntigravityEffortKey = "Rubien.assistant.antigravity.effort"
+
+    static var assistantAntigravityEffort: String {
+        get {
+            let raw = UserDefaults.standard.string(forKey: assistantAntigravityEffortKey) ?? ""
+            return raw.isEmpty ? AssistantModelOptions.defaultEffort(for: .antigravity) : raw
+        }
+        set { UserDefaults.standard.set(newValue, forKey: assistantAntigravityEffortKey) }
+    }
+
+    /// Explicit path to the `agy` binary; empty/unset ⇒ automatic discovery.
+    static let assistantAntigravityBinaryPathKey = "Rubien.assistant.antigravity.binaryPath"
+
+    static var assistantAntigravityBinaryPath: String? {
+        get {
+            let path = UserDefaults.standard.string(forKey: assistantAntigravityBinaryPathKey)
+            return (path?.isEmpty == false) ? path : nil
+        }
+        set {
+            if let newValue, !newValue.isEmpty {
+                UserDefaults.standard.set(newValue, forKey: assistantAntigravityBinaryPathKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: assistantAntigravityBinaryPathKey)
+            }
+        }
+    }
+
     static let referenceTableDensityKey = "Rubien.referenceTableDensity"
     static var referenceTableDensity: ReferenceTableDensity {
         ReferenceTableDensity(rawValue: UserDefaults.standard.string(forKey: referenceTableDensityKey) ?? "") ?? .comfortable
@@ -579,4 +646,56 @@ enum RubienPreferences {
         UserDefaults.standard.set(data, forKey: tableColumnCustomizationKey)
     }
 }
+// MARK: - Per-provider preference routing
+
+extension AgentProviderKind {
+    /// Whether this backend may appear in pickers and Settings and be started by
+    /// default. Antigravity stays hidden behind its preference gate until its
+    /// provider, setup, and update support are complete.
+    var isEnabled: Bool {
+        switch self {
+        case .claude, .codex: true
+        case .antigravity: RubienPreferences.assistantAntigravityEnabled
+        }
+    }
+
+    /// The backends a picker offers, in display order.
+    static var enabledCases: [AgentProviderKind] {
+        enabledCases(antigravityEnabled: RubienPreferences.assistantAntigravityEnabled)
+    }
+
+    /// `enabledCases` for a gate value a view observes (`@AppStorage`), since
+    /// `RubienPreferences` statics do not redraw SwiftUI.
+    static func enabledCases(antigravityEnabled: Bool) -> [AgentProviderKind] {
+        allCases.filter { $0 != .antigravity || antigravityEnabled }
+    }
+
+    /// A picker's rows: the enabled backends, plus `current` when it is hidden
+    /// (a conversation or stored default on a gated backend), so the picker
+    /// always has a matching selection.
+    static func pickerChoices(antigravityEnabled: Bool, keeping current: AgentProviderKind) -> [AgentProviderKind] {
+        let enabled = enabledCases(antigravityEnabled: antigravityEnabled)
+        return enabled.contains(current) ? enabled : enabled + [current]
+    }
+
+    /// The user's explicit executable path for this backend (empty/unset ⇒
+    /// automatic discovery). One switch, so no backend borrows another's path.
+    var binaryPathOverride: String? {
+        get {
+            switch self {
+            case .claude: RubienPreferences.assistantBinaryPath
+            case .codex: RubienPreferences.assistantCodexBinaryPath
+            case .antigravity: RubienPreferences.assistantAntigravityBinaryPath
+            }
+        }
+        nonmutating set {
+            switch self {
+            case .claude: RubienPreferences.assistantBinaryPath = newValue
+            case .codex: RubienPreferences.assistantCodexBinaryPath = newValue
+            case .antigravity: RubienPreferences.assistantAntigravityBinaryPath = newValue
+            }
+        }
+    }
+}
+
 #endif
