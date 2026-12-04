@@ -35,6 +35,10 @@ Config keys (all optional):
           {"exit": n}                       exit the process
       stopReason (default "end_turn"), usage {...}
       after [steps]                         emitted AFTER the prompt response
+  authMethods [{id, name}]                  advertised by initialize (default: oauth-personal)
+  authenticate {delayMs, error {code, message}, hang (bool)}
+                                            how `authenticate` answers (default: {} at once).
+                                            Never opens a browser: the real agy does that.
 """
 import json
 import os
@@ -187,6 +191,24 @@ def handle_prompt(req_id, params):
         run_steps(session_id, turn.get("after", []))
 
 
+DEFAULT_AUTH_METHODS = [{"id": "oauth-personal", "name": "Log in with Google"}]
+
+
+def handle_authenticate(req_id, params):
+    """Sign-in stand-in. The real `authenticate` opens the browser and blocks
+    until its loopback callback; this one waits `delayMs` (or forever with
+    `hang`, until the client kills the process) and then answers."""
+    behavior = config().get("authenticate", {})
+    if behavior.get("hang"):
+        while True:
+            time.sleep(0.05)
+    time.sleep(behavior.get("delayMs", 0) / 1000.0)
+    if "error" in behavior:
+        respond_error(req_id, behavior["error"])
+    else:
+        respond(req_id, {})
+
+
 def main():
     with open("fake-agy-argv.json", "w") as handle:
         json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(),
@@ -226,7 +248,7 @@ def main():
                     "_meta": meta,
                 },
                 "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.23"},
-                "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}],
+                "authMethods": cfg.get("authMethods", DEFAULT_AUTH_METHODS),
             })
         elif method == "session/new":
             if "newError" in cfg:
@@ -263,6 +285,8 @@ def main():
             respond(req_id, {})
         elif method == "session/prompt":
             threading.Thread(target=handle_prompt, args=(req_id, params), daemon=True).start()
+        elif method == "authenticate":
+            threading.Thread(target=handle_authenticate, args=(req_id, params), daemon=True).start()
         else:
             respond_error(req_id, {"code": -32601, "message": "Method not found"})
 

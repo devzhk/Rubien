@@ -517,7 +517,7 @@ final class ProviderUpdateTests: XCTestCase {
     }
 
     @MainActor
-    func testAntigravitySetupOffersInstallButNoSignIn() async throws {
+    func testAntigravitySetupOffersInstallAndSignInThroughACP() async throws {
         let store = ProviderSetupStore(root: directory.appendingPathComponent("setup"))
         let missing = ProviderSetupModel(provider: .antigravity, store: store, home: directory,
             run: { _ in
@@ -529,16 +529,31 @@ final class ProviderUpdateTests: XCTestCase {
         await missing.refresh()
         XCTAssertEqual(missing.installation?.canInstall, true)
         XCTAssertTrue(missing.canInstall)
-        XCTAssertNil(missing.loginCommand)
+        XCTAssertFalse(missing.canSignIn)
+        XCTAssertEqual(missing.loginCommand, "'agy'", "The Terminal fallback is interactive agy")
 
+        // Signing in runs ACP `authenticate` (never the login runner) in Rubien's home.
+        let antigravityHome = directory.appendingPathComponent("antigravity home")
+        let requests = LockedBox<[AntigravitySignInRequest]>([])
         let signedOut = ProviderSetupModel(provider: .antigravity, store: store, home: directory,
+            run: { _ in
+                XCTFail("Antigravity has no login command to run")
+                return ProviderCommandResult(exitCode: 1, timedOut: false, output: "", truncated: false)
+            },
             discover: { _, _ in .init(state: .found, path: "/fake/agy", hint: .unknown, detail: nil) },
-            probe: { _, _ in .installedButUnauthenticated(version: "1.5.23", path: "/fake/agy", reason: "Sign in") })
+            probe: { _, _ in .installedButUnauthenticated(version: "1.5.23", path: "/fake/agy", reason: "Sign in") },
+            antigravityHome: antigravityHome,
+            antigravitySignIn: { request in requests.set(requests.get() + [request]) })
         await signedOut.refresh()
-        XCTAssertFalse(signedOut.canSignIn)
-        XCTAssertNil(signedOut.loginCommand)
+        XCTAssertTrue(signedOut.canSignIn)
+        XCTAssertEqual(signedOut.loginCommand, "'/fake/agy'")
         signedOut.signIn()
+        XCTAssertEqual(signedOut.activity, .signingIn)
+        for _ in 0..<500 where signedOut.activity != nil { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertNil(signedOut.activity)
+        XCTAssertEqual(requests.get().map(\.executablePath), ["/fake/agy"])
+        XCTAssertEqual(requests.get().map(\.home), [antigravityHome])
+        XCTAssertEqual(store.read(provider: .antigravity, action: .login)?.succeeded, true)
     }
 
     /// The factory never hands Antigravity another backend's runtime: it gets a

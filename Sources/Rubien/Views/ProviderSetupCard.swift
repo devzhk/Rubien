@@ -64,11 +64,11 @@ struct ProviderSetupCard: View {
                     Button("Sign in") { model.signIn() }.buttonStyle(.borderedProminent).disabled(!model.canSignIn)
                     Button("Copy sign-in command") { copy(loginCommand) }
                 }
-                Text("Uses your existing account. If a browser doesn’t open, cancel and run this command in Terminal, then recheck.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(signInHint).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Button("Recheck") { Task { await model.refresh() } }.disabled(model.activity != nil || updateAction.isRunning)
+                Button("Recheck") { Task { await model.recheck() } }.disabled(model.activity != nil || updateAction.isRunning)
                 Button("Choose executable…") { chooseExecutable() }.disabled(model.activity != nil || updateAction.isRunning)
                 if model.canCancel { Button("Cancel") { model.cancel() } }
             }
@@ -108,6 +108,21 @@ struct ProviderSetupCard: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refresh(force: false) }
         }
+        // A chat turn that finds Antigravity signed out (or a session that finds it
+        // signed in again) changes what this card should offer.
+        .onReceive(NotificationCenter.default.publisher(for: AntigravityAuthState.didChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+            if model.provider == .antigravity { Task { await model.refresh() } }
+        }
+    }
+
+    private var signInHint: String {
+        switch model.provider {
+        case .claude, .codex:
+            "Uses your existing account. If a browser doesn’t open, cancel and run this command in Terminal, then recheck."
+        case .antigravity:
+            "Signs in with Google in your browser. If a browser doesn’t open, cancel, run this command in Terminal, choose Sign in with Google, then recheck."
+        }
     }
 
     private var status: String {
@@ -145,16 +160,26 @@ struct ProviderSetupCard: View {
 
 struct AssistantSetupView: View {
     @Environment(\.dismiss) private var dismiss
+    /// Observed so the hidden gate shows or hides Antigravity's card at once.
+    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey) private var antigravityEnabled = false
+
+    private var providers: [AgentProviderKind] {
+        AgentProviderKind.managedInstallationProviders(antigravityEnabled: antigravityEnabled)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Set up your assistant").font(.title2.bold())
-            Text("Choose Codex or Claude Code. You can keep using your library without setting up an assistant.")
+            Text(antigravityEnabled
+                 ? "Choose Codex, Claude Code, or Antigravity. You can keep using your library without setting up an assistant."
+                 : "Choose Codex or Claude Code. You can keep using your library without setting up an assistant.")
                 .foregroundStyle(.secondary)
             ScrollView {
                 VStack(spacing: 16) {
-                    ProviderSetupCard(model: .codex)
-                    Divider()
-                    ProviderSetupCard(model: .claude)
+                    ForEach(Array(providers.enumerated()), id: \.element) { index, provider in
+                        if index > 0 { Divider() }
+                        ProviderSetupCard(model: .shared(provider))
+                    }
                 }
             }
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
