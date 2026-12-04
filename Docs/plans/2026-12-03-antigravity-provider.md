@@ -261,6 +261,25 @@ Files: `ChatSessionController.swift` (History and import), `AntigravityProvider.
 
 Checkpoint: focused tests; one live scheduled run against a scratch library.
 
+## Implementation notes (2026-12-03)
+
+Decisions taken while implementing, where the code differs from the phase text above:
+
+- **Signed-out state.** No probe can tell signed-in from signed-out without spending quota or persisting a conversation, so Antigravity counts as signed in until a turn returns `-32000`. `AntigravityAuthState` holds that state in memory, and both the engine and the setup model read it.
+  - Sign in appears after that failed turn. A session that opens or a successful sign-in clears the state.
+  - An explicit Recheck also clears it, which covers the Terminal fallback. If the user is still signed out, the next turn detects it again.
+- **Scheduled approvals.** Antigravity asks permission even for Rubien reads, so a scheduled run allows the silent-read `rubien/` tools: the only ones the `--read-only` server exposes, mirroring Claude's scheduled `--allowedTools`. It denies everything else at once, and no approval card is raised.
+- **Scheduled isolation.**
+  - `config/mcp_config.json` and `config/hooks.json` must each be absent or empty. agy 1.5.23 creates `mcp_config.json` with 0 bytes.
+  - `config/plugins` must be absent or hold only hidden entries.
+  - Skills and workflows are not checked.
+- **CLI.** `jobs --provider antigravity` is accepted whatever the app's gate says. With the gate off, the run fails `providerUnavailable`.
+- **History.**
+  - Every operation runs in its own short-lived `agy acp` process, one per query and never one per row.
+  - A transcript or attribution load claims the session in `AntigravitySessionRegistry`. A session in an active turn is skipped as busy. An idle owner is reaped and later reattaches with `session/resume`. A turn that wants the session closes the history process.
+  - Live `session/list` returns `{sessions: [{sessionId, cwd, title, updatedAt}]}` with no `nextCursor`. `session/load` does not change `updatedAt`.
+- **Live scheduled run.** On `gemini-4-hydrogen`/`low`, the run listed references, had `run_command` denied, and ended `succeeded` without final text. agy recorded none either. An empty successful run is a product question for later.
+
 ## Verification matrix (before enabling by default)
 
 - Fresh conversation: seed obeyed, Rubien read tools run without cards, a write tool raises a card, allow and deny both render correctly.
