@@ -1105,10 +1105,15 @@ rubien-cli jobs delete <job-id>
 
 `--weekdays` accepts comma-separated weekday names (`mon` through `sun`) or
 `daily`, `weekdays`, and `weekends`. `--time` is a local 24-hour wall-clock time
-in `HH:mm` form. Providers are `claude` and `codex`; `antigravity` is a
-recognized provider but cannot run scheduled jobs yet, so `create`/`update`
-reject it with `Provider 'antigravity' cannot run scheduled jobs yet. Use claude
-or codex.` Any other value is `Invalid provider '<value>'. Use claude or codex.`
+in `HH:mm` form. Providers are `claude`, `codex`, and `antigravity`; any other
+value is `Invalid provider '<value>'. Use claude, codex, or antigravity.` The CLI
+accepts `antigravity` even while the app keeps that provider hidden; a run
+whose provider the app cannot start ends `failed` with `providerUnavailable`.
+Antigravity jobs always have web search on (their `webAccess` value is stored
+but not applied). An Antigravity run fails closed with `launchFailed` if
+Rubien's Antigravity home has MCP servers, plugins, or hooks of its own, and
+fails with `providerFailed` (or `permissionDenied` after a denied tool) if the
+agent reaches a tool Rubien doesn't allow; the run's transcript names the tool.
 Creation also supports
 `--model`, `--effort`, `--paused`, `--no-web-access`, and `--no-notify`.
 `jobs update` accepts the same definition fields; boolean values use explicit

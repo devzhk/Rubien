@@ -428,6 +428,32 @@ final class MCPServerTests: XCTestCase {
         XCTAssertTrue(jobs.isEmpty)
     }
 
+    func testAppSchedulingToolAcceptsEveryRecognizedProvider() throws {
+        try skipIfBinaryMissing()
+        let listResponses = try runMCP(
+            [req(id: 1, method: "tools/list")],
+            readOnly: false,
+            appScheduling: true)
+        let tools = try XCTUnwrap(
+            (response(listResponses, id: 1)?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        let definition = try XCTUnwrap(tools.first { $0["name"] as? String == "rubien_create_scheduled_job" })
+        let provider = ((definition["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["provider"]
+            as? [String: Any]
+        XCTAssertEqual(provider?["enum"] as? [String], ["claude", "codex", "antigravity"])
+
+        let callResponses = try runMCP([
+            toolCall(id: 2, name: "rubien_create_scheduled_job", arguments: [
+                "name": "Antigravity papers",
+                "prompt": "Find relevant papers released in the last day",
+                "weekdays": ["mon"],
+                "time": "08:00",
+                "provider": "antigravity",
+            ]),
+        ], readOnly: false, appScheduling: true)
+        let created = try XCTUnwrap(try successfulToolJSON(callResponses, id: 2) as? [String: Any])
+        XCTAssertEqual(created["provider"] as? String, "antigravity")
+    }
+
     func testAppPresentationRejectsMixedShapesExtraFieldsAndBooleanIntegers() throws {
         try skipIfBinaryMissing()
         let responses = try runMCP([

@@ -34,13 +34,13 @@ public enum ScheduledJobProvider: RawStringCodable, Hashable, Sendable {
         }
     }
 
-    /// Whether unattended scheduled jobs may run on this provider. Antigravity is
-    /// recognized but cannot run scheduled jobs until its isolated scheduled
-    /// execution exists.
+    /// Whether unattended scheduled jobs may run on this provider. Every
+    /// recognized provider can; whether one is installed, signed in, or enabled
+    /// in this app is the runner's call at run time.
     public var isSchedulable: Bool {
         switch self {
-        case .claude, .codex: true
-        case .antigravity, .unknown: false
+        case .claude, .codex, .antigravity: true
+        case .unknown: false
         }
     }
 

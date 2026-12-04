@@ -522,14 +522,14 @@ final class ScheduledJobTests: XCTestCase {
         }
     }
 
-    func testAntigravityProviderIsSupportedButNotSchedulable() throws {
+    func testAntigravityProviderIsSupportedAndSchedulable() throws {
         let provider = ScheduledJobProvider(rawValue: "antigravity")
         XCTAssertEqual(provider, .antigravity)
         XCTAssertEqual(provider.rawValue, "antigravity")
         XCTAssertTrue(provider.isSupported)
-        XCTAssertFalse(provider.isSchedulable)
+        XCTAssertTrue(provider.isSchedulable)
         XCTAssertTrue(ScheduledJobProvider.knownCases.contains(.antigravity))
-        XCTAssertEqual(ScheduledJobProvider.schedulableCases, [.claude, .codex])
+        XCTAssertEqual(ScheduledJobProvider.schedulableCases, [.claude, .codex, .antigravity])
 
         XCTAssertTrue(ScheduledJobProvider.claude.isSchedulable)
         XCTAssertTrue(ScheduledJobProvider.codex.isSchedulable)
@@ -541,33 +541,40 @@ final class ScheduledJobTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode([ScheduledJobProvider].self, from: encoded), [.antigravity])
     }
 
-    func testDatabaseRejectsAntigravityScheduledJobs() throws {
+    func testDatabaseAcceptsAntigravityScheduledJobsAndRejectsUnknownProviders() throws {
         let database = try AppDatabase(DatabaseQueue())
         let calendar = utcCalendar()
         var antigravity = definition(name: "Antigravity digest")
         antigravity.provider = .antigravity
-        XCTAssertThrowsError(try database.createScheduledJob(
+        let created = try database.createScheduledJob(
             antigravity,
             now: date("2026-07-13T07:00:00Z"),
             calendar: calendar
-        )) { error in
-            XCTAssertEqual(error as? ScheduledJobError, .unsupportedProvider("antigravity"))
-        }
+        )
+        XCTAssertEqual(created.provider, .antigravity)
 
         let job = try database.createScheduledJob(
             definition(name: "Claude digest"),
             now: date("2026-07-13T07:00:00Z"),
             calendar: calendar
         )
-        XCTAssertThrowsError(try database.updateScheduledJob(
+        let updated = try database.updateScheduledJob(
             id: job.id,
             definition: antigravity,
             now: date("2026-07-13T07:00:00Z"),
             calendar: calendar
+        )
+        XCTAssertEqual(updated.provider, .antigravity)
+
+        var unknown = definition(name: "Future digest")
+        unknown.provider = .unknown("gemini")
+        XCTAssertThrowsError(try database.createScheduledJob(
+            unknown,
+            now: date("2026-07-13T07:00:00Z"),
+            calendar: calendar
         )) { error in
-            XCTAssertEqual(error as? ScheduledJobError, .unsupportedProvider("antigravity"))
+            XCTAssertEqual(error as? ScheduledJobError, .unsupportedProvider("gemini"))
         }
-        XCTAssertEqual(try database.fetchScheduledJob(id: job.id)?.provider, .claude)
     }
 
     func testIndependentWritersSerializeConcurrentClaims() async throws {

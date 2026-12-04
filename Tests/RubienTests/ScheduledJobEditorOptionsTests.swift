@@ -43,7 +43,7 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
     func testClaudeRowsUseCuratedChoicesAndRetainUnknownSavedValues() {
         let models = ScheduledJobEditorOptions.modelRows(
             provider: .claude,
-            codexModels: [],
+            discoveredModels: [],
             current: "future-model",
             catalogLoaded: true
         )
@@ -52,12 +52,51 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
 
         let efforts = ScheduledJobEditorOptions.effortRows(
             provider: .claude,
-            codexModels: [],
+            discoveredModels: [],
             model: "future-model",
             current: "future-effort"
         )
         XCTAssertEqual(efforts.last?.value, "future-effort")
         XCTAssertTrue(efforts.last?.label.contains("not offered") == true)
+    }
+
+    func testAntigravityIsOfferedOnlyWhileItsGateIsOnAndHidesTheWebToggle() {
+        XCTAssertEqual(ScheduledJobEditorOptions.offeredProviders(isEnabled: { $0 != .antigravity }),
+                       [.claude, .codex])
+        XCTAssertEqual(ScheduledJobEditorOptions.offeredProviders(isEnabled: { _ in true }),
+                       [.claude, .codex, .antigravity])
+        XCTAssertTrue(ScheduledJobEditorOptions.showsWebSearchToggle(provider: .claude))
+        XCTAssertTrue(ScheduledJobEditorOptions.showsWebSearchToggle(provider: .codex))
+        XCTAssertFalse(ScheduledJobEditorOptions.showsWebSearchToggle(provider: .antigravity))
+    }
+
+    func testAntigravityRowsUseDiscoveredModelsAndTheirThinkingLevels() {
+        let levels = [
+            CodexEffortInfo(value: "low", label: "Low", description: nil),
+            CodexEffortInfo(value: "high", label: "High", description: nil),
+        ]
+        let models = [
+            CodexModelInfo(id: "gemini-4-neon", displayName: "Gemini 4 Neon", description: nil,
+                           efforts: levels, defaultEffort: "high", isDefault: true, hidden: false),
+            CodexModelInfo(id: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", description: nil,
+                           efforts: levels, defaultEffort: "high", isDefault: false, hidden: false),
+        ]
+        let rows = ScheduledJobEditorOptions.modelRows(
+            provider: .antigravity, discoveredModels: models, current: "", catalogLoaded: true)
+        XCTAssertEqual(rows.map { $0.value }, ["", "gemini-4-neon", "gemini-4-hydrogen"])
+        XCTAssertEqual(rows.first?.label, "Antigravity default")
+        XCTAssertEqual(ScheduledJobEditorOptions.modelRows(
+            provider: .antigravity, discoveredModels: [], current: "", catalogLoaded: false
+        ).first?.label, "Loading Antigravity models…")
+
+        let efforts = ScheduledJobEditorOptions.effortRows(
+            provider: .antigravity, discoveredModels: models, model: "", current: "xhigh")
+        XCTAssertEqual(efforts.map { $0.value }, ["low", "high", "xhigh"])
+        XCTAssertTrue(efforts.last?.label.contains("not offered by Antigravity") == true)
+        let undiscovered = ScheduledJobEditorOptions.effortRows(
+            provider: .antigravity, discoveredModels: [], model: "", current: "")
+        XCTAssertEqual(undiscovered.first?.value, "")
+        XCTAssertGreaterThan(undiscovered.count, 1, "the descriptor's levels stand in before discovery")
     }
 
     func testCodexRowsUseDiscoveredModelsAndSelectedModelsEfforts() {
@@ -87,7 +126,7 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
 
         let modelRows = ScheduledJobEditorOptions.modelRows(
             provider: .codex,
-            codexModels: models,
+            discoveredModels: models,
             current: "gpt-a",
             catalogLoaded: true
         )
@@ -95,7 +134,7 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
 
         let effortRows = ScheduledJobEditorOptions.effortRows(
             provider: .codex,
-            codexModels: models,
+            discoveredModels: models,
             model: "gpt-a",
             current: "ultra"
         )
@@ -105,7 +144,7 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
     func testCodexRowsRetainUnavailablePinnedModelAndDegradeToDefault() {
         let pinnedRows = ScheduledJobEditorOptions.modelRows(
             provider: .codex,
-            codexModels: [],
+            discoveredModels: [],
             current: "retired-model",
             catalogLoaded: true
         )
@@ -113,7 +152,7 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
 
         let unavailableRows = ScheduledJobEditorOptions.modelRows(
             provider: .codex,
-            codexModels: [],
+            discoveredModels: [],
             current: "",
             catalogLoaded: true
         )
@@ -133,7 +172,7 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
         )
         let rows = ScheduledJobEditorOptions.modelRows(
             provider: .codex,
-            codexModels: [model],
+            discoveredModels: [model],
             current: "",
             catalogLoaded: true
         )
@@ -144,7 +183,7 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
     func testAbsentEffortHasProviderDefaultRow() {
         let rows = ScheduledJobEditorOptions.effortRows(
             provider: .claude,
-            codexModels: [],
+            discoveredModels: [],
             model: "",
             current: ""
         )

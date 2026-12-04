@@ -321,7 +321,132 @@ final class ACPProtocolTests: XCTestCase {
         XCTAssertEqual(second.first?.providerItemID, "t:text:1")
     }
 
+    // MARK: Scheduled denial (Phase 4)
+
+    func testDenyReportsAStartedCallOnceAndScheduledForbiddenToolsFail() throws {
+        var mapper = ACPTurnMapper(textIDPrefix: "s", forbiddenToolOutcome: .failed)
+        let write = try XCTUnwrap(ACPToolCall(json: [
+            "toolCallId": "w", "name": "write_file", "status": "pending", "rawInput": ["Path": "/tmp/x.md"],
+        ]))
+        let unknown = try XCTUnwrap(ACPToolCall(json: ["toolCallId": "u", "name": "write_file"]))
+        XCTAssertTrue(mapper.deny(unknown, reason: "no").isEmpty, "a call never started has no chip to deny")
+        _ = mapper.start(write)
+        XCTAssertEqual(mapper.deny(write, reason: "no"),
+                       [ACPMappedEvent(providerItemID: "w", event: .toolDenied(name: "write_file", reason: "no"))])
+        XCTAssertTrue(mapper.deny(write, reason: "no").isEmpty)
+        let schedule = try XCTUnwrap(ACPToolCall(json: ["toolCallId": "c", "name": "schedule"]))
+        _ = mapper.start(schedule)
+        XCTAssertEqual(mapper.forbiddenTool, "schedule")
+        let events = mapper.finish(ACPPromptResult(stopReason: .cancelled, usage: nil))
+        XCTAssertEqual(events.last?.event, .turnCompleted(outcome: .failed, usage: nil))
+    }
+
+    // MARK: Provider History (Phase 4)
+
+    func testInitializeAdvertisesList() {
+        let with = ACPInitializeResult(["agentCapabilities": ["sessionCapabilities": ["list": [:], "load": [:]]]])
+        XCTAssertTrue(with.supportsList)
+        XCTAssertFalse(ACPInitializeResult(["agentCapabilities": ["sessionCapabilities": ["load": [:]]]]).supportsList)
+    }
+
+    func testSessionListDecodesEntriesCursorsAndDates() {
+        let page = ACPSessionList([
+            "sessions": [
+                ["sessionId": "a", "cwd": "/w", "title": "  Attention  ", "updatedAt": "2026-12-03T10:00:00.250Z"],
+                ["id": "b", "title": " ", "updatedAt": "2026-12-03T10:00:00Z"],
+                ["sessionId": "c", "updatedAt": 1_764_756_000_000],
+                ["sessionId": "d", "updatedAt": true],
+                ["title": "no id"],
+            ],
+            "nextCursor": "5",
+        ])
+        XCTAssertEqual(page.sessions.map(\.sessionID), ["a", "b", "c", "d"])
+        XCTAssertEqual(page.sessions[0].title, "Attention")
+        XCTAssertEqual(page.sessions[0].cwd, "/w")
+        XCTAssertNil(page.sessions[1].title)
+        XCTAssertEqual(page.nextCursor, "5")
+        let base = Date(timeIntervalSince1970: 1_764_756_000)
+        XCTAssertEqual(page.sessions[0].updatedAt?.timeIntervalSince1970 ?? 0,
+                       ISO8601DateFormatter().date(from: "2026-12-03T10:00:00Z")!.timeIntervalSince1970 + 0.25,
+                       accuracy: 0.001)
+        XCTAssertEqual(page.sessions[2].updatedAt, base, "milliseconds are recognized")
+        XCTAssertEqual(ACPProtocol.date(1_764_756_000), base)
+        XCTAssertNil(page.sessions[3].updatedAt, "a JSON boolean is not a timestamp")
+        XCTAssertNil(ACPSessionList(["sessions": [], "nextCursor": ""]).nextCursor)
+        XCTAssertEqual(ACPProtocol.sessionListParams(cwd: "/w", cursor: nil) as NSDictionary, ["cwd": "/w"])
+        XCTAssertEqual(ACPProtocol.sessionListParams(cwd: "/w", cursor: "5") as NSDictionary,
+                       ["cwd": "/w", "cursor": "5"])
+    }
+
+    func testStrippingTheContextBlockLeavesOnlyTheUsersWords() {
+        let seeded = AntigravitySeed.contextBlock(seed: "Be brief.") + "\n\nWhat is attention?"
+        XCTAssertEqual(AntigravitySeed.strippingContextBlock(seeded), "What is attention?")
+        XCTAssertEqual(AntigravitySeed.strippingContextBlock("  Plain question  "), "Plain question")
+    }
+
+    func testLoadReplayRendersTheConversationRows() throws {
+        let records = try fixture("load-replay")
+        let replay = ACPHistoryReplay(updates: records
+            .filter { $0.dir == "in" && $0.msg["method"] as? String == "session/update" }
+            .compactMap { ACPSessionUpdate.decode($0.msg["params"] as? [String: Any] ?? [:])?.update })
+        let rows = replay.messages
+        XCTAssertEqual(rows.map(\.role), [.user, .tool, .assistant, .user, .tool, .user, .assistant])
+        XCTAssertEqual(rows.map(\.seq), Array(0..<rows.count))
+        XCTAssertTrue(rows[0].body.hasPrefix("Use the rubien MCP tools"))
+        XCTAssertEqual(replay.firstUserText, rows[0].body)
+        XCTAssertEqual(try chip(rows[1]).name, "rubien/rubien_list_references")
+        XCTAssertEqual(try chip(rows[1]).status, .completed)
+        XCTAssertTrue(rows[2].body.contains("Attention Is All You Need"))
+        XCTAssertEqual(try chip(rows[4]).name, "run_command")
+        XCTAssertEqual(try chip(rows[4]).status, .denied, "a failed call shows as denied")
+        XCTAssertTrue(rows[6].body.hasPrefix("1\n2\n3"))
+        XCTAssertTrue(replay.referencedIDs.isEmpty, "list_references names no reference")
+    }
+
+    func testReplayAttributesRubienArgumentsAndSkipsForbiddenTools() throws {
+        func update(_ json: [String: Any]) throws -> ACPSessionUpdate {
+            try XCTUnwrap(ACPSessionUpdate.decode(["sessionId": "s", "update": json])?.update)
+        }
+        let seeded = AntigravitySeed.contextBlock(seed: "Be brief.") + "\n\nCompare these."
+        let replay = ACPHistoryReplay(updates: [
+            try update(["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": seeded]]),
+            try update(["sessionUpdate": "tool_call", "toolCallId": "e", "name": "mcp_rubien_rubien_get_reference",
+                        "status": "in_progress", "rawInput": ["id": 7, "toolSummary": "Get"]]),
+            try update(["sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed"]),
+            try update(["sessionUpdate": "tool_call", "toolCallId": "l", "name": "call_mcp_tool",
+                        "status": "completed",
+                        "rawInput": ["ServerName": "rubien", "ToolName": "rubien_read_text",
+                                     "Arguments": ["id": "12"]]]),
+            try update(["sessionUpdate": "tool_call", "toolCallId": "x", "name": "schedule", "status": "completed"]),
+            try update(["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "Done."]]),
+        ])
+        XCTAssertEqual(replay.referencedIDs, [7, 12])
+        let rows = replay.messages
+        XCTAssertEqual(rows.map(\.role), [.user, .tool, .tool, .assistant])
+        XCTAssertEqual(rows[0].body, "Compare these.", "Rubien's seed never shows as the user's words")
+        XCTAssertEqual(try chip(rows[1]).name, "rubien/rubien_get_reference")
+        XCTAssertEqual(try chip(rows[1]).status, .completed, "an update rewrites its chip in place")
+        XCTAssertEqual(try chip(rows[2]).name, "rubien/rubien_read_text")
+    }
+
+    func testReplayShowsAPresentationAsItsCards() throws {
+        let cards = #"{"items":[{"authors":"Vaswani et al.","badge":"Library","kind":"library","referenceId":1,"title":"Attention Is All You Need","year":2017}]}"#
+        let call = try XCTUnwrap(ACPSessionUpdate.decode(["sessionId": "s", "update": [
+            "sessionUpdate": "tool_call", "toolCallId": "p", "name": "mcp_rubien_rubien_present_document_cards",
+            "status": "completed", "rawInput": ["items": [["referenceId": 1]]], "rawOutput": cards,
+        ] as [String: Any]])?.update)
+        let replay = ACPHistoryReplay(updates: [
+            .userMessageChunk("Show it."), call, .agentMessageChunk("Here it is."),
+        ])
+        XCTAssertEqual(replay.messages.map(\.role), [.user, .assistant, .paper])
+        XCTAssertTrue(replay.referencedIDs.isEmpty, "cards carry ids inside items, not as arguments")
+    }
+
     // MARK: Helpers
+
+    private func chip(_ row: ChatRenderMessage) throws -> ToolChipPayload {
+        try JSONDecoder().decode(ToolChipPayload.self, from: Data(row.body.utf8))
+    }
 
     private struct Record {
         let dir: String

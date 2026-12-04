@@ -521,6 +521,303 @@ final class AntigravityProviderTests: XCTestCase {
         XCTAssertNil(missing)
     }
 
+    // MARK: Provider History (Phase 4)
+
+    func testHistoryListsThisWorkspacesSessionsNewestFirstInAShortLivedProcess() async throws {
+        let workspace = try makeWorkspace()
+        try writeConfig(["sessions": [
+            ["sessionId": "s-old", "cwd": workspace.path, "title": "Attention paper summary",
+             "updatedAt": "2026-12-01T10:00:00Z"],
+            ["sessionId": "s-other", "cwd": "/somewhere/else", "title": "Elsewhere",
+             "updatedAt": "2026-12-04T10:00:00Z"],
+            ["sessionId": "s-new", "cwd": workspace.path, "updatedAt": "2026-12-03T10:00:00.250Z"],
+        ], "listPageSize": 2], into: workspace)
+        let provider = try makeProvider(home: try makeHome())
+
+        let result = await provider.recentSessionsResult(
+            workspaceURL: workspace, limit: 10, referenceID: nil, deadline: nil)
+
+        XCTAssertFalse(result.didTimeOut)
+        XCTAssertNil(result.failureMessage)
+        XCTAssertEqual(result.sessions.map(\.id), ["s-new", "s-old"])
+        XCTAssertEqual(result.sessions.map(\.preview), [AntigravityHistory.untitledPreview, "Attention paper summary"])
+        let expected = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-03T10:00:00Z")).timeIntervalSince1970 + 0.25
+        XCTAssertEqual(try XCTUnwrap(result.sessions.first?.date).timeIntervalSince1970, expected, accuracy: 0.001)
+        let lists = try readLog(in: workspace).filter { $0["method"] as? String == "session/list" }
+        XCTAssertEqual(lists.map { ($0["params"] as? [String: Any])?["cursor"] as? String }, [nil, "2"])
+        XCTAssertEqual(lists.first.flatMap { ($0["params"] as? [String: Any])?["cwd"] as? String }, workspace.path)
+        XCTAssertEqual(Set(lists.compactMap { $0["pid"] as? Int }).count, 1, "one process for the whole listing")
+        let pid = try XCTUnwrap(lists.first?["pid"] as? Int)
+        XCTAssertNotEqual(kill(pid_t(pid), 0), 0, "the history process is closed when the listing ends")
+        XCTAssertEqual(try requests(in: workspace, method: "session/load").count, 0, "an unscoped listing loads nothing")
+        let turnProcess = await provider.processIDForTesting()
+        XCTAssertNil(turnProcess, "History never starts the turn process")
+    }
+
+    func testHistoryWithoutListCapabilityOrHomeIsEmpty() async throws {
+        let workspace = try makeWorkspace()
+        try writeConfig(["listCapability": false, "sessions": [["sessionId": "s1", "cwd": workspace.path]]], into: workspace)
+        let provider = try makeProvider(home: try makeHome())
+        let result = await provider.recentSessionsResult(workspaceURL: workspace, limit: 5, referenceID: nil, deadline: nil)
+        XCTAssertEqual(result, .completed([]))
+        XCTAssertEqual(try requests(in: workspace, method: "session/list").count, 0)
+
+        let homeless = try makeProvider()
+        let none = await homeless.recentSessionsResult(workspaceURL: workspace, limit: 5, referenceID: nil, deadline: nil)
+        XCTAssertEqual(none, .completed([]))
+        XCTAssertEqual(try requests(in: workspace, method: "initialize").count, 1, "no process without a home")
+    }
+
+    func testHistoryTranscriptReplaysTheConversation() async throws {
+        let workspace = try makeWorkspace()
+        let cards = #"{"items":[{"authors":"Vaswani et al.","badge":"Library","kind":"library","referenceId":7,"title":"Attention Is All You Need","year":2017}]}"#
+        try writeConfig(["replays": ["s1": [
+            ["sessionUpdate": "user_message_chunk", "content": ["type": "text",
+                "text": AntigravitySeed.contextBlock(seed: "SEED") + "\n\nSummarize reference 7."]],
+            ["sessionUpdate": "agent_thought_chunk", "content": ["type": "text", "text": "thinking"]],
+            ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "Let me look."]],
+            ["sessionUpdate": "tool_call", "toolCallId": "c1", "name": "mcp_rubien_rubien_get_reference",
+             "status": "completed", "rawInput": ["id": 7, "toolSummary": "Get"], "rawOutput": "{}"],
+            ["sessionUpdate": "tool_call", "toolCallId": "c2", "name": "run_command", "status": "failed",
+             "rawInput": ["CommandLine": "curl https://example.com"], "rawOutput": "user denied permission"],
+            ["sessionUpdate": "tool_call", "toolCallId": "c3", "name": "schedule", "status": "completed"],
+            ["sessionUpdate": "tool_call", "toolCallId": "c4", "name": "mcp_rubien_rubien_present_document_cards",
+             "status": "completed", "rawInput": ["items": [["referenceId": 7]]], "rawOutput": cards],
+            ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "It introduces "]],
+            ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "the Transformer."]],
+            ["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "Thanks"]],
+        ]]], into: workspace)
+        let provider = try makeProvider(home: try makeHome())
+
+        let result = await provider.sessionTranscriptResult(sessionID: "s1", workspaceURL: workspace)
+
+        XCTAssertTrue(result.wasAdmitted)
+        let rows = result.messages
+        XCTAssertEqual(rows.map(\.role), [.user, .assistant, .tool, .tool, .assistant, .paper, .user])
+        XCTAssertEqual(rows.map(\.seq), Array(0..<rows.count))
+        XCTAssertEqual(rows[0].body, "Summarize reference 7.", "the seed fallback block is not the user's words")
+        XCTAssertEqual(rows[1].body, "Let me look.")
+        XCTAssertEqual(rows[2].body, ChatTranscriptJS.encodeArg(ToolChipPayload(
+            name: "rubien/rubien_get_reference", detail: #"{"id":7}"#, status: .completed)))
+        XCTAssertEqual(rows[3].body, ChatTranscriptJS.encodeArg(ToolChipPayload(
+            name: "run_command", detail: "curl https://example.com", status: .denied)))
+        XCTAssertEqual(rows[4].body, "It introduces the Transformer.")
+        XCTAssertTrue(rows[5].body.contains("Attention Is All You Need"))
+        XCTAssertEqual(rows[6].body, "Thanks")
+
+        let load = try XCTUnwrap(try requests(in: workspace, method: "session/load").first)
+        XCTAssertEqual(load["sessionId"] as? String, "s1")
+        XCTAssertEqual((load["mcpServers"] as? [Any])?.count, 0, "a replay attaches no MCP server")
+        let pid = try XCTUnwrap(try readLog(in: workspace).first { $0["method"] as? String == "session/load" }?["pid"] as? Int)
+        XCTAssertNotEqual(kill(pid_t(pid), 0), 0, "the history process is closed after the load")
+    }
+
+    func testHistoryTranscriptOfAnUnknownSessionIsAdmittedAndEmpty() async throws {
+        let workspace = try makeWorkspace()
+        try writeConfig(["loadError": ["code": -32002, "message": "Session not found"]], into: workspace)
+        let provider = try makeProvider(home: try makeHome())
+        let result = await provider.sessionTranscriptResult(sessionID: "gone", workspaceURL: workspace)
+        XCTAssertEqual(result, .completed([]))
+    }
+
+    func testHistoryScopedToAReferenceUsesReplayedRubienArgumentsInOneProcess() async throws {
+        let workspace = try makeWorkspace()
+        func replay(_ calls: [[String: Any]]) -> [[String: Any]] {
+            [["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "Question"]]]
+                + calls.map { $0.merging(["sessionUpdate": "tool_call", "status": "completed"]) { $1 } }
+        }
+        try writeConfig([
+            "sessions": [
+                ["sessionId": "s-a", "cwd": workspace.path, "title": "About 7", "updatedAt": "2026-12-03T12:00:00Z"],
+                ["sessionId": "s-b", "cwd": workspace.path, "title": "About 9", "updatedAt": "2026-12-03T11:00:00Z"],
+                ["sessionId": "s-c", "cwd": workspace.path, "updatedAt": "2026-12-03T10:00:00Z"],
+            ],
+            "replays": [
+                "s-a": replay([["toolCallId": "a1", "name": "mcp_rubien_rubien_get_reference", "rawInput": ["id": 7]]]),
+                "s-b": replay([["toolCallId": "b1", "name": "mcp_rubien_rubien_get_reference", "rawInput": ["id": "9"]]]),
+                "s-c": replay([["toolCallId": "c1", "name": "call_mcp_tool",
+                                "rawInput": ["ServerName": "rubien", "ToolName": "rubien_cite",
+                                             "Arguments": ["ids": [3, 7]]]]]),
+            ],
+        ], into: workspace)
+        let provider = try makeProvider(home: try makeHome())
+
+        let scoped = await provider.recentSessionsResult(workspaceURL: workspace, limit: 10, referenceID: 7, deadline: nil)
+
+        XCTAssertFalse(scoped.didTimeOut)
+        XCTAssertEqual(scoped.sessions.map(\.id), ["s-a", "s-c"])
+        XCTAssertEqual(scoped.sessions.map(\.preview), ["About 7", "Question"], "untitled rows fall back to the first user message")
+        let log = try readLog(in: workspace).filter { $0["kind"] as? String == "request" }
+        XCTAssertEqual(Set(log.compactMap { $0["pid"] as? Int }).count, 1, "one history process for the list and every load")
+        XCTAssertEqual(try requests(in: workspace, method: "session/load").map { $0["sessionId"] as? String }, ["s-a", "s-b", "s-c"])
+        XCTAssertEqual(try requests(in: workspace, method: "session/close").map { $0["sessionId"] as? String }, ["s-a", "s-b", "s-c"])
+
+        // Unchanged sessions are not replayed again.
+        let again = await provider.recentSessionsResult(workspaceURL: workspace, limit: 10, referenceID: 9, deadline: nil)
+        XCTAssertEqual(again.sessions.map(\.id), ["s-b"])
+        XCTAssertEqual(try requests(in: workspace, method: "session/load").count, 3)
+    }
+
+    func testHistoryTranscriptRefusesASessionInAnActiveTurn() async throws {
+        let workspace = try makeWorkspace()
+        try writeConfig(["turns": [["steps": [["text": "first"]]], ["steps": [["hang": true]]]]], into: workspace)
+        let provider = try makeProvider()
+        let opening = try await runTurn(provider, turn(workspace: workspace))
+        let session = try XCTUnwrap(opening.sessionID)
+
+        let box = EventBox()
+        let stream = provider.send(turn: turn(workspace: workspace, resume: session))
+        let running = Task { try await collect(stream, into: box) }
+        try await waitUntil { (try? self.requests(in: workspace, method: "session/prompt").count) == 2 }
+
+        let result = await provider.sessionTranscriptResult(sessionID: session, workspaceURL: workspace)
+
+        XCTAssertFalse(result.wasAdmitted, "a session in an active turn is busy")
+        XCTAssertEqual(try requests(in: workspace, method: "session/load").count, 0, "no history process ran against it")
+        provider.cancel()
+        let events = try await withTimeout(10) { try await running.value }
+        XCTAssertEqual(events.last, .turnCompleted(outcome: .interrupted, usage: events.usage))
+    }
+
+    func testHistoryTranscriptReapsAnIdleOwnerAndTheNextTurnResumes() async throws {
+        let workspace = try makeWorkspace()
+        let provider = try makeProvider()
+        let opening = try await runTurn(provider, turn(workspace: workspace))
+        let session = try XCTUnwrap(opening.sessionID)
+        let livePID = await provider.processIDForTesting()
+        let turnPID = try XCTUnwrap(livePID)
+        try writeConfig(["replays": [session: [
+            ["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "hello"]],
+            ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "ok"]],
+        ]]], into: workspace)
+
+        let result = await provider.sessionTranscriptResult(sessionID: session, workspaceURL: workspace)
+
+        XCTAssertEqual(result.messages.map(\.body), ["hello", "ok"])
+        XCTAssertNotEqual(kill(turnPID, 0), 0, "the idle turn process was reaped before the load")
+        let reaped = await provider.processIDForTesting()
+        XCTAssertNil(reaped)
+
+        _ = try await runTurn(provider, turn(workspace: workspace, resume: session))
+        let newPID = await provider.processIDForTesting()
+        let resumes = try readLog(in: workspace).filter {
+            $0["method"] as? String == "session/resume" && $0["pid"] as? Int == newPID.map(Int.init)
+        }
+        XCTAssertEqual(resumes.count, 1, "the next turn reattaches with session/resume")
+    }
+
+    // MARK: Scheduled runs (Phase 4)
+
+    func testScheduledRunAllowsRubienReadsDeniesEverythingElseAndUsesTheReadOnlyServer() async throws {
+        let workspace = try makeWorkspace()
+        let read: [String: Any] = [
+            "toolCallId": "r1", "name": "mcp_rubien_rubien_get_reference", "status": "pending", "rawInput": ["id": 7],
+        ]
+        let command: [String: Any] = [
+            "toolCallId": "x1", "name": "run_command", "status": "pending", "rawInput": ["CommandLine": "touch /tmp/x"],
+        ]
+        try writeConfig(["turn": ["steps": [
+            ["permission": read, "id": 1, "onAllow": [
+                ["update": ["sessionUpdate": "tool_call_update", "toolCallId": "r1", "status": "completed", "rawOutput": "{}"]],
+            ]],
+            ["permission": command, "id": 2, "onDeny": [
+                ["update": ["sessionUpdate": "tool_call_update", "toolCallId": "x1", "status": "failed",
+                            "rawOutput": "user denied permission"]],
+                ["text": "I couldn't run that."],
+            ]],
+        ]]], into: workspace)
+        let channel = MCPContentChannel(
+            cliURL: URL(fileURLWithPath: "/Applications/Rubien.app/Contents/Helpers/rubien-cli"),
+            libraryRoot: URL(fileURLWithPath: "/tmp/rubien-test-library"))
+        let provider = try makeProvider(channel: channel)
+
+        let events = try await runTurn(provider, turn(workspace: workspace, mode: .scheduled))
+
+        XCTAssertFalse(events.contains { if case .approvalRequested = $0 { return true }; return false },
+                       "nobody is asked in a scheduled run")
+        XCTAssertTrue(events.contains(.toolUseCompleted(name: "rubien/rubien_get_reference")))
+        let denials = events.filter { if case .toolDenied = $0 { return true }; return false }
+        XCTAssertEqual(denials, [.toolDenied(name: "run_command", reason: AntigravityEngine.scheduledDenialReason)])
+        XCTAssertEqual(events.last, .turnCompleted(outcome: .succeeded, usage: events.usage))
+        let answers = try responses(in: workspace).map {
+            (($0["result"] as? [String: Any])?["outcome"] as? [String: Any])?["optionId"] as? String
+        }
+        XCTAssertEqual(answers, ["allow", "deny"])
+        let server = try XCTUnwrap((try requests(in: workspace, method: "session/new").first?["mcpServers"] as? [[String: Any]])?.first)
+        XCTAssertEqual(server["args"] as? [String], ["mcp", "--read-only"])
+    }
+
+    func testScheduledForbiddenToolFailsTheRunAndNamesTheTool() async throws {
+        let workspace = try makeWorkspace()
+        try writeConfig(["turn": ["steps": [
+            ["update": ["sessionUpdate": "tool_call", "toolCallId": "call_s", "name": "invoke_subagent",
+                        "status": "in_progress", "rawInput": [:]]],
+            ["hang": true],
+        ]]], into: workspace)
+        let provider = try makeProvider()
+
+        let events = try await runTurn(provider, turn(workspace: workspace, mode: .scheduled))
+
+        XCTAssertTrue(events.contains(.providerNotice(
+            "Antigravity tried to use `invoke_subagent`, which Rubien doesn’t allow, so this scheduled run failed.")))
+        XCTAssertEqual(events.last, .turnCompleted(outcome: .failed, usage: events.usage))
+        XCTAssertEqual(try notifications(in: workspace, method: "session/cancel").count, 1)
+    }
+
+    func testScheduledRunFailsClosedWhenTheHomeHasItsOwnTools() async throws {
+        let workspace = try makeWorkspace()
+        let home = try makeHome()
+        let config = home.appendingPathComponent("config", isDirectory: true)
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        try Data(#"{"mcpServers":{"github":{"command":"gh-mcp"}}}"#.utf8)
+            .write(to: config.appendingPathComponent("mcp_config.json"))
+        let provider = try makeProvider(home: home)
+
+        do {
+            _ = try await runTurn(provider, turn(workspace: workspace, mode: .scheduled))
+            XCTFail("a scheduled run must not start")
+        } catch let error as AgentProviderError {
+            XCTAssertEqual(error, .isolationUnavailable)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: workspace.appendingPathComponent("fake-agy-argv.json").path), "agy never started")
+
+        // The same home still serves interactive conversations.
+        let interactive = try await runTurn(provider, turn(workspace: workspace))
+        XCTAssertEqual(interactive.last, .turnCompleted(outcome: .succeeded, usage: interactive.usage))
+    }
+
+    func testIsolationAcceptsOnlyAnEmptyHome() throws {
+        let home = try makeHome()
+        let config = home.appendingPathComponent("config", isDirectory: true)
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        XCTAssertNoThrow(try AntigravityIsolation.verify(home: home))
+        XCTAssertNoThrow(try AntigravityIsolation.verify(home: home.appendingPathComponent("missing")))
+
+        let mcp = config.appendingPathComponent("mcp_config.json")
+        for empty in ["", "  \n", "{}", #"{"mcpServers":{}}"#] {
+            try Data(empty.utf8).write(to: mcp)
+            XCTAssertNoThrow(try AntigravityIsolation.verify(home: home), "“\(empty)” is empty")
+        }
+        for configured in [#"{"mcpServers":{"x":{}}}"#, "not json", "[]"] {
+            try Data(configured.utf8).write(to: mcp)
+            XCTAssertThrowsError(try AntigravityIsolation.verify(home: home), "“\(configured)”")
+        }
+        try Data().write(to: mcp)
+
+        let plugins = config.appendingPathComponent("plugins", isDirectory: true)
+        try FileManager.default.createDirectory(at: plugins, withIntermediateDirectories: true)
+        try Data().write(to: plugins.appendingPathComponent(".DS_Store"))
+        XCTAssertNoThrow(try AntigravityIsolation.verify(home: home))
+        try FileManager.default.createDirectory(
+            at: plugins.appendingPathComponent("tasks"), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try AntigravityIsolation.verify(home: home))
+        try FileManager.default.removeItem(at: plugins)
+
+        try Data(#"{"PreToolUse":[{"command":"echo hi"}]}"#.utf8).write(to: config.appendingPathComponent("hooks.json"))
+        XCTAssertThrowsError(try AntigravityIsolation.verify(home: home))
+    }
+
     // MARK: Helpers
 
     private var fakeAgyPath: String {
@@ -566,11 +863,20 @@ final class AntigravityProviderTests: XCTestCase {
 
     private func turn(
         workspace: URL, prompt: String = "hello", resume: String? = nil, seed: String? = nil,
-        model: String? = nil, effort: String? = nil, attachments: [ChatAttachment] = []
+        model: String? = nil, effort: String? = nil, attachments: [ChatAttachment] = [],
+        mode: AgentExecutionMode = .interactive
     ) -> AgentTurnRequest {
         AgentTurnRequest(
             workspaceURL: workspace, resumeSessionID: resume, prompt: prompt,
-            attachments: attachments, seed: seed, modelOverride: model, effortOverride: effort)
+            attachments: attachments, seed: seed, modelOverride: model, effortOverride: effort,
+            executionMode: mode)
+    }
+
+    /// An existing Antigravity home (History lists nothing without one).
+    private func makeHome() throws -> URL {
+        let home = try makeScratchDirectory("agy home").appendingPathComponent("antigravity", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        return home
     }
 
     private func readJSON(_ url: URL) throws -> [String: Any] {

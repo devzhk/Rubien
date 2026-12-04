@@ -112,6 +112,8 @@ struct ACPInitializeResult: Sendable, Equatable {
     let supportsResume: Bool
     let supportsLoad: Bool
     let supportsClose: Bool
+    /// `session/list` (Provider History).
+    let supportsList: Bool
     let supportsImages: Bool
     let supportsEmbeddedContext: Bool
     let agentVersion: String?
@@ -126,6 +128,7 @@ struct ACPInitializeResult: Sendable, Equatable {
         supportsResume = session["resume"] != nil
         supportsLoad = session["load"] != nil || capabilities["loadSession"] as? Bool == true
         supportsClose = session["close"] != nil
+        supportsList = session["list"] != nil
         let prompt = capabilities["promptCapabilities"] as? [String: Any] ?? [:]
         supportsImages = prompt["image"] as? Bool == true
         supportsEmbeddedContext = prompt["embeddedContext"] as? Bool == true
@@ -614,9 +617,21 @@ enum AntigravitySeed {
             .joined(separator: "\n\n")
     }
 
+    static let contextBlockHeader = "Instructions from Rubien for this whole conversation:"
+
     /// The first-turn fallback when `initialize` does not advertise the seed key.
     static func contextBlock(seed: String?) -> String {
-        "Instructions from Rubien for this whole conversation:\n\n" + instructions(seed: seed)
+        contextBlockHeader + "\n\n" + instructions(seed: seed)
+    }
+
+    /// A replayed user message without the fallback context block, which is
+    /// Rubien's instructions, not the user's words. The block always ends with
+    /// `workInConversation`.
+    static func strippingContextBlock(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(contextBlockHeader) else { return trimmed }
+        guard let end = trimmed.range(of: workInConversation) else { return "" }
+        return String(trimmed[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -640,6 +655,9 @@ struct ACPTurnMapper {
     static let executorFailurePrefix = "⚠ failed to construct executor"
 
     private let textIDPrefix: String
+    /// How a turn stopped by the allowlist ends: interrupted in a conversation,
+    /// failed in an unattended scheduled run (Phase 4).
+    private let forbiddenToolOutcome: AgentTurnOutcome
     private var segment = 0
     private var segmentText = ""
     private var namesByCallID: [String: String] = [:]
@@ -650,8 +668,9 @@ struct ACPTurnMapper {
     private(set) var forbiddenTool: String?
     private(set) var sawExecutorFailure = false
 
-    init(textIDPrefix: String) {
+    init(textIDPrefix: String, forbiddenToolOutcome: AgentTurnOutcome = .interrupted) {
         self.textIDPrefix = textIDPrefix
+        self.forbiddenToolOutcome = forbiddenToolOutcome
     }
 
     var textItemID: String { "\(textIDPrefix):text:\(segment)" }
@@ -738,6 +757,16 @@ struct ACPTurnMapper {
         }
     }
 
+    /// A permission Rubien itself denied (scheduled runs): the call is denied at
+    /// once with `reason`, and the agent's later `failed` update adds nothing.
+    mutating func deny(_ call: ACPToolCall, reason: String) -> [ACPMappedEvent] {
+        guard let name = namesByCallID[call.toolCallID],
+              terminal.insert(call.toolCallID).inserted
+        else { return [] }
+        return [ACPMappedEvent(
+            providerItemID: call.toolCallID, event: .toolDenied(name: name, reason: reason))]
+    }
+
     /// Commit the open text segment and advance the segment id.
     mutating func flushText() -> [ACPMappedEvent] {
         guard !segmentText.isEmpty else { return [] }
@@ -756,7 +785,7 @@ struct ACPTurnMapper {
         let outcome: AgentTurnOutcome
         var notice: String?
         if forbiddenTool != nil {
-            outcome = .interrupted
+            outcome = forbiddenToolOutcome
         } else {
             switch result.stopReason {
             case .endTurn:
@@ -830,5 +859,199 @@ struct ACPTurnMapper {
 
     private static func firstLine(_ text: String) -> String? {
         ACPProtocol.lines(in: text).lazy.compactMap(ACPProtocol.trimmedDetail).first
+    }
+}
+
+// MARK: - Provider History (Phase 4)
+
+/// One `session/list` entry (agy 1.5.23: `sessionId`, `cwd`, `title`, `updatedAt`).
+struct ACPSessionInfo: Sendable, Equatable {
+    let sessionID: String
+    let cwd: String?
+    let title: String?
+    let updatedAt: Date?
+
+    init(sessionID: String, cwd: String?, title: String?, updatedAt: Date?) {
+        self.sessionID = sessionID
+        self.cwd = cwd
+        self.title = title
+        self.updatedAt = updatedAt
+    }
+
+    init?(json: Any?) {
+        guard let object = json as? [String: Any],
+              let id = (object["sessionId"] as? String) ?? (object["id"] as? String),
+              !id.isEmpty
+        else { return nil }
+        sessionID = id
+        cwd = object["cwd"] as? String
+        title = (object["title"] as? String).flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        updatedAt = ACPProtocol.date(object["updatedAt"])
+    }
+}
+
+/// A `session/list` page.
+struct ACPSessionList: Sendable, Equatable {
+    let sessions: [ACPSessionInfo]
+    let nextCursor: String?
+
+    init(_ result: [String: Any]) {
+        sessions = (result["sessions"] as? [Any] ?? []).compactMap { ACPSessionInfo(json: $0) }
+        nextCursor = (result["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
+extension ACPProtocol {
+    static func sessionListParams(cwd: String, cursor: String?) -> [String: Any] {
+        var params: [String: Any] = ["cwd": cwd]
+        if let cursor { params["cursor"] = cursor }
+        return params
+    }
+
+    /// An ISO-8601 timestamp (with or without fractional seconds) or a number of
+    /// seconds (milliseconds when implausibly large) since 1970.
+    static func date(_ value: Any?) -> Date? {
+        if let text = value as? String {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: text) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter.date(from: text)
+        }
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID()
+        else { return nil }
+        let seconds = number.doubleValue
+        return Date(timeIntervalSince1970: seconds > 100_000_000_000 ? seconds / 1000 : seconds)
+    }
+
+    /// Whitespace-collapsed, ellipsis-truncated History text.
+    static func collapsed(_ value: String, limit: Int) -> String {
+        let collapsed = value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return collapsed.count > limit ? String(collapsed.prefix(limit - 1)) + "…" : collapsed
+    }
+}
+
+/// Rebuilds a conversation from the updates `session/load` replays: one
+/// `user_message_chunk` / `agent_message_chunk` per message and each tool call as a
+/// single completed (or failed) `tool_call` carrying `rawOutput`, with no
+/// `tool_call_update` (agy 1.5.23; a later update is still honored). Mirrors the
+/// live mapping: Rubien tools under their normalized `rubien/<tool>` names, chips
+/// only for allowlisted tools, successful paper presentations merged into one
+/// paper row per turn, and thoughts ignored.
+///
+/// `referencedIDs` is the History "This document" attribution: the reference ids
+/// the replayed Rubien tool calls' arguments address (`ReferenceAttribution`'s one
+/// shared policy), whatever the call's outcome.
+struct ACPHistoryReplay {
+    private struct Chip {
+        let index: Int
+        let payload: ToolChipPayload
+    }
+
+    private(set) var referencedIDs: Set<Int64> = []
+    private var rows: [ChatRenderMessage] = []
+    private var assistantText = ""
+    private var chips: [String: Chip] = [:]
+    private var names: [String: String] = [:]
+    private var presentations: [(callID: String, ordinal: Int, group: ChatPaperGroup)] = []
+
+    init() {}
+
+    init<S: Sequence>(updates: S) where S.Element == ACPSessionUpdate {
+        for update in updates { append(update) }
+    }
+
+    /// The finished rows: open assistant text and the last turn's papers committed.
+    var messages: [ChatRenderMessage] {
+        var copy = self
+        copy.endTurn()
+        return copy.rows
+    }
+
+    /// The first user message (the History title fallback).
+    var firstUserText: String? {
+        rows.first { $0.role == .user }?.body
+    }
+
+    mutating func append(_ update: ACPSessionUpdate) {
+        switch update {
+        case .userMessageChunk(let text):
+            endTurn()
+            let visible = AntigravitySeed.strippingContextBlock(text)
+            guard !visible.isEmpty else { return }
+            rows.append(ChatRenderMessage(role: .user, body: visible, seq: rows.count))
+        case .agentMessageChunk(let text):
+            assistantText += text
+        case .toolCall(let call), .toolCallUpdate(let call):
+            tool(call)
+        case .agentThoughtChunk, .configOptionUpdate, .usageUpdate, .sessionInfo, .other:
+            break
+        }
+    }
+
+    private mutating func tool(_ call: ACPToolCall) {
+        guard let name = ACPToolIdentity.normalizedName(name: call.name, input: call.input)
+                ?? names[call.toolCallID]
+        else { return }
+        names[call.toolCallID] = name
+        let rubienPrefix = "\(ReferenceAttribution.serverName)/"
+        if name.hasPrefix(rubienPrefix) {
+            referencedIDs.formUnion(ReferenceAttribution.referencedIDs(
+                tool: String(name.dropFirst(rubienPrefix.count)),
+                arguments: ACPToolIdentity.toolArguments(name: call.name, input: call.input)))
+        }
+        // A tool outside the allowlist stopped its live turn before it showed, so
+        // History doesn't show it either.
+        guard ACPToolPolicy.isAllowed(name) else { return }
+        flushAssistantText()
+        let status: ToolChipStatus
+        switch call.status {
+        case "completed": status = .completed
+        case "failed": status = .denied
+        default: status = .started
+        }
+        if ChatPaperPresentation.isPresentationTool(name), status == .completed,
+           let group = ChatPaperPresentation.decodeToolResult(call.rawOutput) {
+            // Like Codex History: a successful presentation is its cards, not a chip.
+            presentations.append((call.toolCallID, presentations.count, group))
+            if chips[call.toolCallID] != nil { setChip(call, name: name, status: status) }
+            return
+        }
+        setChip(call, name: name, status: status)
+    }
+
+    private mutating func setChip(_ call: ACPToolCall, name: String, status: ToolChipStatus) {
+        let detail = ACPTurnMapper.detail(for: call, name: name)
+        if let existing = chips[call.toolCallID] {
+            let payload = ToolChipPayload(
+                name: name, detail: detail ?? existing.payload.detail, status: status)
+            rows[existing.index] = ChatRenderMessage(
+                role: .tool, body: ChatTranscriptJS.encodeArg(payload), seq: existing.index)
+            chips[call.toolCallID] = Chip(index: existing.index, payload: payload)
+        } else {
+            let payload = ToolChipPayload(name: name, detail: detail, status: status)
+            chips[call.toolCallID] = Chip(index: rows.count, payload: payload)
+            rows.append(ChatRenderMessage(
+                role: .tool, body: ChatTranscriptJS.encodeArg(payload), seq: rows.count))
+        }
+    }
+
+    private mutating func flushAssistantText() {
+        let text = assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
+        assistantText = ""
+        guard !text.isEmpty else { return }
+        rows.append(ChatRenderMessage(role: .assistant, body: text, seq: rows.count))
+    }
+
+    private mutating func endTurn() {
+        flushAssistantText()
+        if let group = ChatPaperPresentation.merge(presentations),
+           let body = ChatPaperPresentation.encodeHistoryGroup(group) {
+            rows.append(ChatRenderMessage(role: .paper, body: body, seq: rows.count))
+        }
+        presentations.removeAll()
     }
 }

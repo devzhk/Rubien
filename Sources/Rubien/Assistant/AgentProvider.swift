@@ -792,7 +792,9 @@ enum AgentProviderError: LocalizedError, Equatable, Sendable {
     /// A staged attachment vanished, became unreadable, or no longer has a
     /// provider-supported representation before the turn could start.
     case attachmentUnreadable(String)
-    /// Scheduled Codex could not enumerate and disable ambient MCP servers.
+    /// A scheduled run could not prove the provider's own configured tools are
+    /// off (Codex: ambient MCP servers it could not enumerate and disable;
+    /// Antigravity: MCP servers, plugins, or hooks in Rubien's Antigravity home).
     case isolationUnavailable
     /// This build has no runtime for the selected backend.
     case providerUnavailable(String)
@@ -806,7 +808,7 @@ enum AgentProviderError: LocalizedError, Equatable, Sendable {
         case .attachmentUnreadable(let name):
             return "The attachment \(name) could not be read before sending."
         case .isolationUnavailable:
-            return "Codex's configured tools could not be isolated for this scheduled run."
+            return "The assistant’s own configured tools could not be isolated for this scheduled run."
         case .providerUnavailable(let reason):
             return reason
         }
