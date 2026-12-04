@@ -18,14 +18,21 @@ struct ProviderNativeInstaller: Equatable, Sendable {
 }
 
 /// Shared setup metadata; the terminal command remains the vendor's published command.
-/// Every per-provider answer is an exhaustive switch. Antigravity has no managed
-/// install, sign-in, or documentation link yet (nil), so no flow can borrow
-/// Claude's or Codex's.
+/// Every per-provider answer is an exhaustive switch, so no flow can borrow another
+/// provider's facts. Antigravity has no sign-in route here yet (nil): its sign-in
+/// goes through ACP in a later phase.
 extension AgentProviderKind {
-    /// The providers whose installations Rubien manages today: release checks,
-    /// Update now, scheduled update checks, and quit-time cleanup. An explicit
-    /// list, not `allCases`: Antigravity joins once it has setup and update facts.
-    static let managedInstallationProviders: [AgentProviderKind] = [.codex, .claude]
+    /// The providers whose installations Rubien manages: release checks, Update
+    /// now, scheduled update checks, notices, and quit-time cleanup. Antigravity
+    /// joins only while its hidden gate is on, so Rubien never checks releases or
+    /// shows update notices for a provider the user cannot see.
+    static var managedInstallationProviders: [AgentProviderKind] {
+        managedInstallationProviders(antigravityEnabled: AgentProviderKind.antigravity.isEnabled)
+    }
+
+    static func managedInstallationProviders(antigravityEnabled: Bool) -> [AgentProviderKind] {
+        [.codex, .claude] + (antigravityEnabled ? [.antigravity] : [])
+    }
 
     var setupName: String {
         switch self {
@@ -54,7 +61,13 @@ extension AgentProviderKind {
                                     redirectHosts: ["chatgpt.com", "releases.openai.com"],
                                     verifiedRoot: ".codex/packages/standalone")
         case .antigravity:
-            nil
+            // The script is served directly (no redirect) and installs one regular
+            // file, `~/.local/bin/agy`. The script's own release download goes to
+            // Google's updater service, which Rubien never contacts itself.
+            ProviderNativeInstaller(url: URL(string: "https://antigravity.google/cli/install.sh")!,
+                                    shell: "/bin/bash", publishedShell: "bash",
+                                    redirectHosts: ["antigravity.google"],
+                                    verifiedRoot: ".local/bin")
         }
     }
     var installerURL: URL? { nativeInstaller?.url }
@@ -62,7 +75,7 @@ extension AgentProviderKind {
         switch self {
         case .claude: URL(string: "https://code.claude.com/docs/en/overview")!
         case .codex: URL(string: "https://learn.chatgpt.com/docs/codex/cli")!
-        case .antigravity: nil
+        case .antigravity: URL(string: "https://antigravity.google/docs/getting-started")!
         }
     }
     var officialInstallCommand: String? {
@@ -89,8 +102,24 @@ extension AgentProviderKind {
         switch self {
         case .claude: return [local] + brew + [npm]
         case .codex: return [npm] + brew + [local]
-        // No well-known locations yet; discovery falls back to the login shell.
-        case .antigravity: return []
+        case .antigravity: return [local] + brew
+        }
+    }
+
+    /// Whether a native launcher's resolved target is what the official installer
+    /// creates. Claude and Codex link into a versioned tree; Antigravity's installer
+    /// writes a single regular file at the launcher path itself.
+    func isVerifiedNativeTarget(_ target: String, home: URL) -> Bool {
+        guard let installer = nativeInstaller else { return false }
+        let root = home.appendingPathComponent(installer.verifiedRoot).path
+        switch self {
+        case .claude, .codex:
+            return target.hasPrefix(root + "/")
+        case .antigravity:
+            let launcher = root + "/" + setupBinary
+            guard target == launcher,
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: launcher) else { return false }
+            return attributes[.type] as? FileAttributeType == .typeRegular
         }
     }
 }
@@ -132,7 +161,8 @@ struct ProviderInstallation: Equatable, Sendable {
         let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         if target.contains("/Cellar/") || target.contains("/Caskroom/") { return .homebrew }
         if target.contains("/node_modules/") { return .npm }
-        if target.contains("/.codex/packages/standalone/") || target.contains("/.local/share/claude/versions/") {
+        if target.contains("/.codex/packages/standalone/") || target.contains("/.local/share/claude/versions/")
+            || target.hasSuffix("/.local/bin/agy") {
             return .native
         }
         return .unknown
@@ -254,8 +284,19 @@ enum ProviderSetupEnvironment {
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"
         env["TERM"] = "dumb"
         env["NO_COLOR"] = "1"
-        if provider == .codex { env["CODEX_NON_INTERACTIVE"] = "1" }
+        for entry in providerEntries(provider) { env[entry.key] = entry.value }
         return env
+    }
+
+    /// Provider-specific entries, also shown in the displayed install procedure.
+    /// Antigravity's background updater stays off in every process Rubien starts
+    /// (plan, decision 7); the variable does not block an explicit `agy update`.
+    static func providerEntries(_ provider: AgentProviderKind) -> [(key: String, value: String)] {
+        switch provider {
+        case .codex: [("CODEX_NON_INTERACTIVE", "1")]
+        case .claude: []
+        case .antigravity: [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")]
+        }
     }
 }
 #endif

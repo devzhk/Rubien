@@ -29,6 +29,11 @@ struct ProviderUpdatesView: View {
                 if result.source == .codexNative || result.source == .claudeNative {
                     Text("The provider manages native updates. The latest release may differ from your selected channel or version policy.")
                         .font(.caption).foregroundStyle(.secondary)
+                } else if result.source == .antigravityNative {
+                    // agy updates itself only from its interactive CLI; `agy acp` and
+                    // Rubien's other agy processes never do (plan, decision 7).
+                    Text("Antigravity updates itself only while you use agy in Terminal. Rubien’s conversations never update it, so use Update now when a new release appears.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             } else if !model.isChecking, model.detail == nil, model.record.lastError == nil {
                 Text("Releases have not been checked yet.").font(.caption).foregroundStyle(.secondary)
@@ -187,15 +192,18 @@ struct ProviderUpdateInstructions: View {
 /// An overlay leaves the window's toolbar and sidebar layout untouched.
 struct ProviderUpdateNotices: View {
     @ObservedObject private var codex = ProviderUpdateModel.codex
-    @ObservedObject private var claude = ProviderUpdateModel.claude
+    /// Observed so that turning Antigravity's gate off hides its notice at once;
+    /// `managedInstallationProviders` reads the same preference.
+    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey) private var antigravityEnabled = false
 
     var body: some View {
         VStack(alignment: .center, spacing: 10) {
             if showsVisualPreview {
                 ProviderUpdateNotice(model: codex, visualPreview: true)
             } else {
-                ProviderUpdateNotice(model: codex)
-                ProviderUpdateNotice(model: claude)
+                ForEach(AgentProviderKind.managedInstallationProviders(antigravityEnabled: antigravityEnabled), id: \.self) {
+                    ProviderUpdateNotice(model: .shared($0))
+                }
             }
         }
         .padding(12)

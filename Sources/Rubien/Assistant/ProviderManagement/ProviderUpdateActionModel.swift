@@ -15,8 +15,9 @@ struct ProviderAutomaticUpdatePolicy: Codable, Equatable {
 final class ProviderUpdateActionModel: ObservableObject {
     static let codex = ProviderUpdateActionModel(provider: .codex)
     static let claude = ProviderUpdateActionModel(provider: .claude)
-    /// Antigravity's own model. No maintenance plan exists for it yet, so
-    /// preparation reports the update as unsupported and nothing can run.
+    /// Antigravity's own model: a verified `~/.local/bin/agy` gets the native
+    /// `agy update` plan. Callers reach it through `managedInstallationProviders`,
+    /// so it stays idle while Antigravity's gate is off.
     static let antigravity = ProviderUpdateActionModel(provider: .antigravity)
     static func shared(_ provider: AgentProviderKind) -> ProviderUpdateActionModel {
         switch provider {
@@ -363,17 +364,9 @@ final class ProviderUpdateActionModel: ObservableObject {
                 ? ProviderUsageCoordinator.packageRoot(plan.launcher) == plan.root
                 : ProviderBinaryFingerprint.read(plan.launcher)?.target.hasPrefix(plan.root + "/") == true
             guard sameOwner else { throw ProviderSetupError.verification }
-            if installed > previous, plan.method != .claudeNative,
-               let target = ProviderReleaseVersion(plan.targetVersion), installed < target {
-                throw ProviderMutationError.failed("The updater installed \(raw), which is older than the requested release. Recheck before retrying.")
-            }
-            guard result.exitCode == 0, !result.timedOut else {
-                throw ProviderMutationError.failed("The updater did not finish successfully. Installed version: \(raw). Recheck before retrying.")
-            }
-            if installed == previous {
-                stage = "No update applied. Installed: \(raw). The provider may be following a different channel or policy."
-            } else {
-                stage = "Updated to \(raw). New conversations will use this version."
+            switch plan.outcome(exitCode: result.exitCode, timedOut: result.timedOut, installed: installed) {
+            case .failed(let message): throw ProviderMutationError.failed(message)
+            case .updated(let status), .alreadyCurrent(let status): stage = status
             }
             try journal(plan, stage: stage!, finished: true, script: downloadedScript)
             policy = try changePolicy(plan.identity) {

@@ -205,7 +205,7 @@ struct ProviderInstallerPlan: Sendable {
     static func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'" }
     var displayedProcedure: String {
         "/usr/bin/curl " + downloadArguments.map(Self.quote).joined(separator: " ") + "\n"
-        + (provider == .codex ? "CODEX_NON_INTERACTIVE=1 " : "")
+        + ProviderSetupEnvironment.providerEntries(provider).map { "\($0.key)=\($0.value) " }.joined()
         + installer.shell + " " + Self.quote(script.path)
     }
     func validateDownload() throws -> String { try inspectDownload().hash }

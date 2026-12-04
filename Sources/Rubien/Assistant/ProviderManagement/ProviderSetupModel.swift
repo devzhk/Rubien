@@ -8,8 +8,8 @@ import RubienCore
 final class ProviderSetupModel: ObservableObject {
     static let claude = ProviderSetupModel(provider: .claude)
     static let codex = ProviderSetupModel(provider: .codex)
-    /// Antigravity's own model: it has no installer or sign-in route yet, so
-    /// `canInstall`/`canSignIn` stay false and the probe reports it unavailable.
+    /// Antigravity's own model: the official installer is offered and its probe is
+    /// version-only. It has no sign-in route here yet, so `canSignIn` stays false.
     static let antigravity = ProviderSetupModel(provider: .antigravity)
     static func shared(_ provider: AgentProviderKind) -> ProviderSetupModel {
         switch provider {
@@ -253,7 +253,7 @@ final class ProviderSetupModel: ObservableObject {
                 let expected = home.appendingPathComponent(".local/bin/\(provider.setupBinary)").path
                 guard FileManager.default.isExecutableFile(atPath: expected),
                       let fingerprint = ProviderBinaryFingerprint.read(expected),
-                      fingerprint.target.hasPrefix(nativeRoot.path + "/") else { throw ProviderSetupError.verification }
+                      provider.isVerifiedNativeTarget(fingerprint.target, home: home) else { throw ProviderSetupError.verification }
                 let versionResult = try await run(.init(executable: expected, arguments: ["--version"],
                     environment: env, directory: directory, timeout: 10, inheritedLock: lock.descriptor))
                 guard versionResult.exitCode == 0, !versionResult.timedOut,
@@ -400,8 +400,34 @@ final class ProviderSetupModel: ObservableObject {
         case .claude:
             return await ClaudeCodeProvider(executableOverride: override).isAvailable()
         case .antigravity:
-            return .notFound(reason: AssistantProviderFactory.antigravityUnavailableReason)
+            return await versionOnlyAvailability(provider: provider, override: override)
         }
+    }
+
+    /// Antigravity's availability is version-only (plan, Phase 2 item 4): resolve the
+    /// executable and read `--version`. Installed counts as signed in until a turn
+    /// reports otherwise, and no probe spends the user's quota.
+    nonisolated static func versionOnlyAvailability(
+        provider: AgentProviderKind, override: String?, store: ProviderSetupStore = .standard,
+        discover: @Sendable (AgentProviderKind, String?) async -> ProviderInstallation = {
+            await ProviderInstallationDetector.discover(provider: $0, override: $1)
+        },
+        version: @Sendable (AgentProviderKind, String) async -> String? = {
+            await ProviderUpdateModel.readVersion(provider: $0, path: $1)
+        }
+    ) async -> AgentAvailability {
+        if let maintenance = store.maintenanceAvailability(provider: provider) { return maintenance }
+        let found = await discover(provider, override)
+        guard found.state == .found, let path = found.path else {
+            return .notFound(reason: found.detail ?? "\(provider.setupName) is not installed. Install it or choose its executable.")
+        }
+        guard let version = await version(provider, path) else {
+            var availability = AgentAvailability.notFound(
+                reason: "\(provider.setupName) was found, but `\(provider.setupBinary) --version` did not answer. Recheck or choose another executable.")
+            availability.resolvedPath = path
+            return availability
+        }
+        return .installed(version: version, path: path)
     }
 }
 #endif

@@ -43,9 +43,13 @@ struct ProviderReleaseVersion: Comparable, Sendable {
 /// Public distribution metadata describes a release, not permission to replace an installation.
 enum ProviderReleaseSource: String, Codable, Sendable {
     case codexNative, claudeNative, codexNPM, claudeNPM, codexHomebrew, claudeHomebrew
+    /// Antigravity's public GitHub release (`tag_name` is a bare version). Rubien
+    /// never calls the updater's own, undocumented service.
+    case antigravityNative
 
-    /// nil when no public release metadata describes this installation (an
-    /// unknown method, or a provider without a release source yet: Antigravity).
+    /// nil when no public release metadata describes this installation: an unknown
+    /// method, or an Antigravity install other than the official native one (no
+    /// npm package or Homebrew cask has been verified for it).
     static func source(provider: AgentProviderKind, hint: ProviderInstallation.MethodHint) -> Self? {
         switch provider {
         case .codex:
@@ -63,7 +67,10 @@ enum ProviderReleaseSource: String, Codable, Sendable {
             case .unknown, .selectedPath, .notInstalled, .inaccessible: return nil
             }
         case .antigravity:
-            return nil
+            switch hint {
+            case .native: return .antigravityNative
+            case .npm, .homebrew, .unknown, .selectedPath, .notInstalled, .inaccessible: return nil
+            }
         }
     }
 
@@ -76,6 +83,7 @@ enum ProviderReleaseSource: String, Codable, Sendable {
         case .claudeNPM: address = "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code/latest"
         case .codexHomebrew: address = "https://formulae.brew.sh/api/cask/codex.json"
         case .claudeHomebrew: address = "https://formulae.brew.sh/api/cask/claude-code.json"
+        case .antigravityNative: address = "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest"
         }
         return URL(string: address)!
     }
@@ -84,6 +92,7 @@ enum ProviderReleaseSource: String, Codable, Sendable {
         case .codexNative, .claudeNative: return "Native latest release"
         case .codexNPM, .claudeNPM: return "Public npm latest release"
         case .codexHomebrew, .claudeHomebrew: return "Homebrew cask release"
+        case .antigravityNative: return "GitHub latest release"
         }
     }
     var updateCommand: String? {
@@ -92,9 +101,13 @@ enum ProviderReleaseSource: String, Codable, Sendable {
         case .claudeNPM: return "npm install -g @anthropic-ai/claude-code@latest"
         case .codexHomebrew: return "brew upgrade --cask codex"
         case .claudeHomebrew: return "brew upgrade --cask claude-code"
+        // The documented command; it takes no flags and updates in place.
+        case .antigravityNative: return "agy update"
         case .codexNative, .claudeNative: return nil
         }
     }
+    /// GitHub's REST API asks clients to name the media type they accept.
+    var accept: String? { self == .antigravityNative ? "application/vnd.github+json" : nil }
 
     func decode(_ data: Data) throws -> ProviderReleaseVersion {
         guard !data.isEmpty, data.count <= ProviderReleaseClient.maximumBytes else { throw ProviderReleaseError.invalidMetadata }
@@ -112,6 +125,14 @@ enum ProviderReleaseSource: String, Codable, Sendable {
                     throw ProviderReleaseError.invalidMetadata
                 }
                 value = String(tag.dropFirst(6))
+            case .antigravityNative:
+                // The tag is a bare version (`1.5.23`); a `v` prefix or any other
+                // shape is a contract change and fails as unrecognized.
+                guard let tag = object["tag_name"] as? String,
+                      object["draft"] as? Bool != true, object["prerelease"] as? Bool != true else {
+                    throw ProviderReleaseError.invalidMetadata
+                }
+                value = tag
             case .codexNPM, .claudeNPM:
                 let name = self == .codexNPM ? "@openai/codex" : "@anthropic-ai/claude-code"
                 guard object["name"] as? String == name else { throw ProviderReleaseError.invalidMetadata }
@@ -158,6 +179,7 @@ enum ProviderReleaseClient {
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: source.url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.setValue("Rubien-Provider-Updates", forHTTPHeaderField: "User-Agent")
+        if let accept = source.accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
         let (bytes, response) = try await session.bytes(for: request)
         try validateResponse(response, source: source, now: Date())
         var data = Data()
@@ -171,6 +193,19 @@ enum ProviderReleaseClient {
     static func validateResponse(_ response: URLResponse, source: ProviderReleaseSource, now: Date) throws {
         guard let http = response as? HTTPURLResponse, response.url == source.url else {
             throw ProviderReleaseError.unexpectedResponse
+        }
+        // GitHub's unauthenticated limit (60 an hour per address) answers 403 or
+        // 429: secondary limits send Retry-After, the primary limit sends an
+        // exhausted remaining count and its reset time in epoch seconds.
+        if source == .antigravityNative, http.statusCode == 403 || http.statusCode == 429 {
+            if let until = retryDate(http.value(forHTTPHeaderField: "Retry-After"), now: now) {
+                throw ProviderReleaseError.rateLimited(until)
+            }
+            if http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0",
+               let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init), reset.isFinite {
+                throw ProviderReleaseError.rateLimited(
+                    min(max(now, Date(timeIntervalSince1970: reset)), now.addingTimeInterval(7 * 86400)))
+            }
         }
         if http.statusCode == 429 || http.statusCode == 503 {
             let fallback = http.statusCode == 429 ? "60" : nil
