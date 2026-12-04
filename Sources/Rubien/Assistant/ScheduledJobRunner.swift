@@ -176,6 +176,7 @@ final class ScheduledJobRunner {
         var receivedSession = false
         var completion: AgentTurnCompletion?
         var permissionDenied = false
+        var producedAnswer = false
         var storageFailed = false
         var providerStreamFailed = false
         do {
@@ -219,9 +220,11 @@ final class ScheduledJobRunner {
                     permissionDenied = true
                 case .turnCompleted(let terminal):
                     completion = terminal
-                case .modelResolved, .assistantDelta, .assistantMessageCompleted,
-                     .toolUseStarted, .toolUseCompleted, .paperPresentation,
-                     .providerNotice:
+                case .assistantDelta(let text), .assistantMessageCompleted(let text):
+                    if !text.allSatisfy(\.isWhitespace) { producedAnswer = true }
+                case .paperPresentation:
+                    producedAnswer = true
+                case .modelResolved, .toolUseStarted, .toolUseCompleted, .providerNotice:
                     break
                 }
             }
@@ -243,6 +246,13 @@ final class ScheduledJobRunner {
             fallbackOutcome = .interrupted
         } else {
             switch completion?.outcome {
+            case .succeeded where permissionDenied && !producedAnswer:
+                // The provider finished cleanly but said nothing after a tool was
+                // denied (Antigravity ends such turns with an empty end_turn). An
+                // unattended run with no answer did not do its job.
+                status = .failed
+                failure = .permissionDenied
+                fallbackOutcome = .succeeded
             case .succeeded:
                 status = .succeeded
                 failure = nil
@@ -265,10 +275,14 @@ final class ScheduledJobRunner {
                 fallbackOutcome = providerStreamFailed ? .failed : .interrupted
             }
         }
+        // The turn keeps the provider's clean finish; only the run records an
+        // answerless denial as a failure.
+        let turnFailureKind = completion?.outcome == .succeeded && failure == .permissionDenied
+            ? nil : failure?.rawValue
         do {
             _ = try await recorder.finish(
                 fallbackOutcome: fallbackOutcome,
-                failureKind: failure?.rawValue,
+                failureKind: turnFailureKind,
                 scheduledRunStatusOverride: status,
                 scheduledRunFailureOverride: failure
             )

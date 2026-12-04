@@ -278,7 +278,7 @@ Decisions taken while implementing, where the code differs from the phase text a
   - Every operation runs in its own short-lived `agy acp` process, one per query and never one per row.
   - A transcript or attribution load claims the session in `AntigravitySessionRegistry`. A session in an active turn is skipped as busy. An idle owner is reaped and later reattaches with `session/resume`. A turn that wants the session closes the history process.
   - Live `session/list` returns `{sessions: [{sessionId, cwd, title, updatedAt}]}` with no `nextCursor`. `session/load` does not change `updatedAt`.
-- **Live scheduled run.** On `gemini-4-hydrogen`/`low`, the run listed references, had `run_command` denied, and ended `succeeded` without final text. agy recorded none either. An empty successful run is a product question for later.
+- **Live scheduled run.** On `gemini-4-hydrogen`/`low`, the run listed references, had `run_command` denied, and ended `succeeded` without final text. agy recorded none either. An empty successful run was a product question; decided 2026-12-04: a scheduled run that ends cleanly with no answer (no non-blank text and no paper card) after any tool was denied is recorded as Failed (`permissionDenied`), for every provider. The turn keeps the provider's clean finish; only the run carries the failure (`ScheduledJobRunner`).
 
 ## Verification matrix (before enabling by default)
 
