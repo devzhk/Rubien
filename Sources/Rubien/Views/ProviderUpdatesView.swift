@@ -241,11 +241,7 @@ private struct ProviderUpdateNotice: View {
         if !previewDismissed, visualPreview || model.notice != nil || action.presentedPlan != nil {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor.mixedTowardWhite(by: 0.12))
-                        .saturation(0.60)
-                        .accessibilityHidden(true)
+                    ProviderMarkIcon(provider: model.provider)
                     Text(action.presentedPlan != nil && !visualPreview
                          ? "\(model.provider.setupName) update"
                          : "New \(model.provider.setupName) release available").font(.headline)
@@ -378,6 +374,53 @@ private struct ProviderUpdateButtonStyle: ButtonStyle {
             .onHover { hovered = $0 }
             .animation(.easeOut(duration: 0.12), value: hovered)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
+/// The provider's own mark (Claude spark, OpenAI blossom for Codex, Antigravity "A"),
+/// bundled in `Resources/ProviderIcon<Name>.png`. The monochrome blossom is drawn as a
+/// template so it follows the label color in light and dark mode. Falls back to a
+/// generic download symbol.
+struct ProviderMarkIcon: View {
+    let provider: AgentProviderKind
+    var size: CGFloat = 18
+
+    var body: some View {
+        Group {
+            if let image = Self.image(for: provider) {
+                Image(nsImage: image)
+                    .renderingMode(Self.isMonochrome(provider) ? .template : .original)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(.primary)
+            } else {
+                Image(systemName: "arrow.down.circle.fill")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(Color.accentColor.mixedTowardWhite(by: 0.12))
+                    .saturation(0.60)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private static let images: [AgentProviderKind: NSImage] = Dictionary(
+        uniqueKeysWithValues: AgentProviderKind.allCases.compactMap { provider in
+            Bundle.module.image(forResource: resourceName(for: provider)).map { (provider, $0) }
+        })
+
+    static func image(for provider: AgentProviderKind) -> NSImage? { images[provider] }
+
+    static func isMonochrome(_ provider: AgentProviderKind) -> Bool { provider == .codex }
+
+    static func resourceName(for provider: AgentProviderKind) -> String {
+        switch provider {
+        case .claude: "ProviderIconClaude"
+        case .codex: "ProviderIconCodex"
+        case .antigravity: "ProviderIconAntigravity"
+        }
     }
 }
 #endif

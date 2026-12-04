@@ -394,6 +394,14 @@ final class ProviderUpdateTests: XCTestCase {
         XCTAssertNil(model.notice)
     }
 
+    func testEveryProviderHasABundledMarkIcon() {
+        for provider in AgentProviderKind.allCases {
+            let image = ProviderMarkIcon.image(for: provider)
+            XCTAssertNotNil(image, "missing \(ProviderMarkIcon.resourceName(for: provider)).png")
+            XCTAssertEqual(image?.size.width, image?.size.height, "\(provider) mark should be square")
+        }
+    }
+
     // MARK: Antigravity setup, release, and gating facts
 
     func testReleaseSourcesArePerProviderAndAntigravityIsNativeOnly() {
