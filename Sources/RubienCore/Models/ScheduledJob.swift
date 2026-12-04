@@ -4,12 +4,14 @@ import GRDB
 public enum ScheduledJobProvider: RawStringCodable, Hashable, Sendable {
     case claude
     case codex
+    case antigravity
     case unknown(String)
 
     public init(rawValue: String) {
         switch rawValue {
         case "claude": self = .claude
         case "codex": self = .codex
+        case "antigravity": self = .antigravity
         default: self = .unknown(rawValue)
         }
     }
@@ -18,18 +20,34 @@ public enum ScheduledJobProvider: RawStringCodable, Hashable, Sendable {
         switch self {
         case .claude: "claude"
         case .codex: "codex"
+        case .antigravity: "antigravity"
         case let .unknown(value): value
         }
     }
 
+    /// A provider this build recognizes. Conversations and attribution may carry
+    /// any supported provider; scheduling is narrower (`isSchedulable`).
     public var isSupported: Bool {
         switch self {
-        case .claude, .codex: true
+        case .claude, .codex, .antigravity: true
         case .unknown: false
         }
     }
 
-    public static let knownCases: [ScheduledJobProvider] = [.claude, .codex]
+    /// Whether unattended scheduled jobs may run on this provider. Antigravity is
+    /// recognized but cannot run scheduled jobs until its isolated scheduled
+    /// execution exists.
+    public var isSchedulable: Bool {
+        switch self {
+        case .claude, .codex: true
+        case .antigravity, .unknown: false
+        }
+    }
+
+    public static let knownCases: [ScheduledJobProvider] = [.claude, .codex, .antigravity]
+
+    /// The providers a scheduled job may be created or edited with.
+    public static let schedulableCases: [ScheduledJobProvider] = knownCases.filter(\.isSchedulable)
 
 }
 

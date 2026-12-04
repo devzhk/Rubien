@@ -2,31 +2,96 @@
 import Foundation
 import Darwin
 
+/// Rubien-managed native installer facts: the vendor's published script, the
+/// shell it runs under, the hosts its download may redirect to, and the native
+/// install root Rubien verifies afterwards.
+struct ProviderNativeInstaller: Equatable, Sendable {
+    let url: URL
+    /// Absolute shell that runs the downloaded script.
+    let shell: String
+    /// The shell named in the vendor's published `curl … | <shell>` command.
+    let publishedShell: String
+    let redirectHosts: [String]
+    /// The native install root, relative to the home directory, that a verified
+    /// installation must resolve into.
+    let verifiedRoot: String
+}
+
 /// Shared setup metadata; the terminal command remains the vendor's published command.
+/// Every per-provider answer is an exhaustive switch. Antigravity has no managed
+/// install, sign-in, or documentation link yet (nil), so no flow can borrow
+/// Claude's or Codex's.
 extension AgentProviderKind {
-    var setupName: String { self == .codex ? "Codex" : "Claude Code" }
-    var setupBinary: String { self == .codex ? "codex" : "claude" }
-    var installerURL: URL {
-        URL(string: self == .codex ? "https://chatgpt.com/codex/install.sh" : "https://claude.ai/install.sh")!
+    /// The providers whose installations Rubien manages today: release checks,
+    /// Update now, scheduled update checks, and quit-time cleanup. An explicit
+    /// list, not `allCases`: Antigravity joins once it has setup and update facts.
+    static let managedInstallationProviders: [AgentProviderKind] = [.codex, .claude]
+
+    var setupName: String {
+        switch self {
+        case .claude: "Claude Code"
+        case .codex: "Codex"
+        case .antigravity: "Antigravity"
+        }
     }
-    var setupDocumentationURL: URL {
-        URL(string: self == .codex ? "https://learn.chatgpt.com/docs/codex/cli" : "https://code.claude.com/docs/en/overview")!
+    var setupBinary: String {
+        switch self {
+        case .claude: "claude"
+        case .codex: "codex"
+        case .antigravity: "agy"
+        }
     }
-    var installerShell: String { self == .codex ? "/bin/sh" : "/bin/bash" }
-    var officialInstallCommand: String {
-        "curl -fsSL \(installerURL.absoluteString) | \(self == .codex ? "sh" : "bash")"
+    var nativeInstaller: ProviderNativeInstaller? {
+        switch self {
+        case .claude:
+            ProviderNativeInstaller(url: URL(string: "https://claude.ai/install.sh")!,
+                                    shell: "/bin/bash", publishedShell: "bash",
+                                    redirectHosts: ["claude.ai", "downloads.claude.ai"],
+                                    verifiedRoot: ".local/share/claude/versions")
+        case .codex:
+            ProviderNativeInstaller(url: URL(string: "https://chatgpt.com/codex/install.sh")!,
+                                    shell: "/bin/sh", publishedShell: "sh",
+                                    redirectHosts: ["chatgpt.com", "releases.openai.com"],
+                                    verifiedRoot: ".codex/packages/standalone")
+        case .antigravity:
+            nil
+        }
     }
-    var installProcedure: String {
-        ProviderInstallerPlan(provider: self, directory: URL(fileURLWithPath: "/<temporary directory>"))
+    var installerURL: URL? { nativeInstaller?.url }
+    var setupDocumentationURL: URL? {
+        switch self {
+        case .claude: URL(string: "https://code.claude.com/docs/en/overview")!
+        case .codex: URL(string: "https://learn.chatgpt.com/docs/codex/cli")!
+        case .antigravity: nil
+        }
+    }
+    var officialInstallCommand: String? {
+        nativeInstaller.map { "curl -fsSL \($0.url.absoluteString) | \($0.publishedShell)" }
+    }
+    var installProcedure: String? {
+        ProviderInstallerPlan(provider: self, directory: URL(fileURLWithPath: "/<temporary directory>"))?
             .displayedProcedure
     }
 
-    var loginArguments: [String] { self == .codex ? ["login"] : ["auth", "login"] }
+    /// Arguments for the provider's own sign-in command, or nil when Rubien has
+    /// no sign-in route for it.
+    var loginArguments: [String]? {
+        switch self {
+        case .claude: ["auth", "login"]
+        case .codex: ["login"]
+        case .antigravity: nil
+        }
+    }
     func setupCandidates(home: URL) -> [String] {
         let local = home.appendingPathComponent(".local/bin/\(setupBinary)").path
         let npm = home.appendingPathComponent(".npm-global/bin/\(setupBinary)").path
         let brew = ["/opt/homebrew/bin/\(setupBinary)", "/usr/local/bin/\(setupBinary)"]
-        return self == .codex ? [npm] + brew + [local] : [local] + brew + [npm]
+        switch self {
+        case .claude: return [local] + brew + [npm]
+        case .codex: return [npm] + brew + [local]
+        // No well-known locations yet; discovery falls back to the login shell.
+        case .antigravity: return []
+        }
     }
 }
 

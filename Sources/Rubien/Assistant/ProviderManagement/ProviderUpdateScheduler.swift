@@ -36,9 +36,11 @@ final class ProviderUpdateScheduler: ObservableObject {
 
     private func checkDue() async {
         guard let launchedAt, Date().timeIntervalSince(launchedAt) >= 30 else { return }
-        await ProviderUpdateModel.codex.check()
-        await ProviderUpdateModel.claude.check()
-        for provider: AgentProviderKind in [.codex, .claude] {
+        let providers = AgentProviderKind.managedInstallationProviders
+        for provider in providers {
+            await ProviderUpdateModel.shared(provider).check()
+        }
+        for provider in providers {
             let model = ProviderUpdateModel.shared(provider)
             await ProviderUpdateActionModel.shared(provider).prepare(installation: model.installation, snapshot: model.record.snapshot)
         }

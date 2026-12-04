@@ -118,7 +118,7 @@ struct ProviderUpdateInstructions: View {
                 if let plan = action.plan, action.canUpdate {
                     Text("This updates your shared \(model.provider.setupName) installation, also used by Terminal and other apps.")
                     Text("Rubien will run").font(.caption.weight(.semibold))
-                    Text(plan.method == .codexNative ? model.provider.installProcedure : plan.command)
+                    Text((plan.method == .codexNative ? model.provider.installProcedure : nil) ?? plan.command)
                         .font(.caption.monospaced()).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     if plan.needsUsageExclusion {
@@ -144,7 +144,9 @@ struct ProviderUpdateInstructions: View {
                 Text(path).font(.caption.monospaced()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Link("Official update instructions", destination: model.provider.setupDocumentationURL)
+            if let documentation = model.provider.setupDocumentationURL {
+                Link("Official update instructions", destination: documentation)
+            }
             Text(action.plan != nil
                  ? "Rubien refreshes the installed version and model list after updating."
                  : "After updating in Terminal, click Recheck in Assistant settings to refresh the installed version and model list.")

@@ -25,7 +25,7 @@ final class ProviderInstallerLiveTests: XCTestCase {
         print("LIVE evidence: \(runRoot.path)")
         for provider in [AgentProviderKind.codex, .claude] {
             let bootstrap = root.appendingPathComponent("\(provider.rawValue)-bootstrap")
-            let plan = ProviderInstallerPlan(provider: provider, directory: bootstrap)
+            let plan = try XCTUnwrap(ProviderInstallerPlan(provider: provider, directory: bootstrap))
             let inspectedHash = try plan.validateDownload()
             // Bind this live run to its prepared fixture, not a production Codex pin.
             let reviewedHash = hashes[provider] ?? inspectedHash
@@ -48,8 +48,8 @@ final class ProviderInstallerLiveTests: XCTestCase {
                     guard request.environment["HOME"] == home.path else {
                         throw ProviderSetupError.command("Live test refused a command outside its temporary home")
                     }
-                    if request.executable == provider.installerShell {
-                        let downloaded = ProviderInstallerPlan(provider: provider, directory: request.directory)
+                    if request.executable == provider.nativeInstaller?.shell {
+                        let downloaded = try XCTUnwrap(ProviderInstallerPlan(provider: provider, directory: request.directory))
                         // Keep the model's real download/validation; add only the live-test
                         // approval gate immediately before executing vendor script bytes.
                         guard try downloaded.validateDownload() == reviewedHash else {
@@ -129,7 +129,7 @@ final class ProviderInstallerLiveTests: XCTestCase {
                 let probeDescriptor = probeLock!.descriptor
                 let loginEnvironment = environment
                 let login = Task {
-                    try await ProviderMaintenanceRunner.run(executable: binary.path, arguments: provider.loginArguments,
+                    try await ProviderMaintenanceRunner.run(executable: binary.path, arguments: try XCTUnwrap(provider.loginArguments),
                         environment: loginEnvironment, directory: home, timeout: mode == "timeout" ? 5 : 60,
                         retainOutput: false, inheritedLock: probeDescriptor)
                 }

@@ -57,8 +57,14 @@ enum ProviderMaintenancePlanner {
                 .first { FileManager.default.isExecutableFile(atPath: $0) }
         }
         if installation.hint == .npm {
-            guard provider == .codex else {
+            let package: String
+            switch provider {
+            case .codex:
+                package = "@openai/codex"
+            case .claude:
                 throw ProviderMutationError.unsupported("Claude Code manages its own npm updates and version policy. Use its official update command for this installation.")
+            case .antigravity:
+                throw ProviderMutationError.unsupported("Rubien cannot update \(provider.setupName) through npm.")
             }
             guard let root = ProviderUsageCoordinator.packageRoot(path), root.contains("/lib/node_modules/"),
                   let npm = executable("npm"), let node = executable("node"),
@@ -66,7 +72,6 @@ enum ProviderMaintenancePlanner {
                   let nodeFingerprint = ProviderBinaryFingerprint.read(node) else {
                 throw ProviderMutationError.unsupported("Could not identify the npm and Node installation used by this executable.")
             }
-            let package = provider == .codex ? "@openai/codex" : "@anthropic-ai/claude-code"
             let packageRoot = URL(fileURLWithPath: root)
             let prefix = packageRoot.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
             let metadata = try json(at: packageRoot.appendingPathComponent("package.json"))
@@ -100,19 +105,26 @@ enum ProviderMaintenancePlanner {
                 targetVersion: target.rawValue, arguments: args, environment: env)
         }
         if installation.hint == .native {
-            if provider == .claude {
+            let nativeRoot: String
+            switch provider {
+            case .claude:
                 for key in ["DISABLE_UPDATES", "DISABLE_AUTOUPDATER"] {
                     env[key] = ProcessInfo.processInfo.environment[key]
                 }
                 if let disabled = env["DISABLE_UPDATES"], ["1", "true", "yes"].contains(disabled.lowercased()) {
                     throw ProviderMutationError.unsupported("Claude Code updates are disabled by your environment policy.")
                 }
+                nativeRoot = ".local/share/claude"
+            case .codex:
+                nativeRoot = ".codex/packages/standalone"
+            case .antigravity:
+                throw ProviderMutationError.unsupported("Rubien cannot update \(provider.setupName) yet. Use its official update instructions.")
             }
             let launcher = home.appendingPathComponent(".local/bin/" + provider.setupBinary).path
             guard path == launcher else {
                 throw ProviderMutationError.unsupported("This is a custom native launcher. Use the provider’s update instructions.")
             }
-            let root = home.appendingPathComponent(provider == .codex ? ".codex/packages/standalone" : ".local/share/claude").path
+            let root = home.appendingPathComponent(nativeRoot).path
             guard fingerprint.target.hasPrefix(root + "/"), FileManager.default.isWritableFile(atPath: root) else {
                 throw ProviderMutationError.unsupported("The native installation owner could not be verified.")
             }

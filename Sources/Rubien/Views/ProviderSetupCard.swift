@@ -36,29 +36,33 @@ struct ProviderSetupCard: View {
             if let message = model.message {
                 Text(message).font(.caption).fixedSize(horizontal: false, vertical: true)
             }
-            if model.installation?.canInstall == true {
+            if model.installation?.canInstall == true,
+               let installCommand = model.provider.officialInstallCommand,
+               let procedure = model.provider.installProcedure {
                 Text("Installs the official CLI for your macOS account, shared with Terminal and other apps. Sign-in is a separate step.")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("Official terminal command").font(.caption.weight(.medium))
-                Text(model.provider.officialInstallCommand).font(.caption.monospaced())
+                Text(installCommand).font(.caption.monospaced())
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Install") { model.install() }.buttonStyle(.borderedProminent).disabled(!model.canInstall)
-                    Button("Copy command") { copy(model.provider.officialInstallCommand) }
-                    Link("Official instructions", destination: model.provider.setupDocumentationURL)
+                    Button("Copy command") { copy(installCommand) }
+                    if let documentation = model.provider.setupDocumentationURL {
+                        Link("Official instructions", destination: documentation)
+                    }
                 }
                 DisclosureGroup("What Rubien will run", isExpanded: $showingProcedure) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Rubien downloads the complete script, validates it, then runs it without a terminal. The temporary folder is created when you click Install.")
-                        Text(model.provider.installProcedure).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(procedure).font(.caption.monospaced()).textSelection(.enabled)
                     }.font(.caption).padding(.top, 4)
                 }
             }
-            if model.canSignIn || model.activity == .signingIn {
-                Text(model.loginCommand).font(.caption.monospaced()).textSelection(.enabled)
+            if model.canSignIn || model.activity == .signingIn, let loginCommand = model.loginCommand {
+                Text(loginCommand).font(.caption.monospaced()).textSelection(.enabled)
                 HStack {
                     Button("Sign in") { model.signIn() }.buttonStyle(.borderedProminent).disabled(!model.canSignIn)
-                    Button("Copy sign-in command") { copy(model.loginCommand) }
+                    Button("Copy sign-in command") { copy(loginCommand) }
                 }
                 Text("Uses your existing account. If a browser doesn’t open, cancel and run this command in Terminal, then recheck.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -122,8 +126,7 @@ struct ProviderSetupCard: View {
         NSPasteboard.general.setString(text, forType: .string)
     }
     private func setOverride(_ path: String?) {
-        if model.provider == .codex { RubienPreferences.assistantCodexBinaryPath = path }
-        else { RubienPreferences.assistantBinaryPath = path }
+        model.provider.binaryPathOverride = path
         selectedOverride = path ?? ""
         updateAction.invalidateSelection()
         ProviderUpdateModel.shared(model.provider).invalidateSelection()

@@ -612,7 +612,7 @@ private func normalizedScheduledJobDefinition(
     guard definition.recurrence.isValid else {
         throw ScheduledJobError.invalidRecurrence
     }
-    guard definition.provider.isSupported else {
+    guard definition.provider.isSchedulable else {
         throw ScheduledJobError.unsupportedProvider(definition.provider.rawValue)
     }
     return definition

@@ -25,6 +25,20 @@ struct AgentBackendDescriptor {
     let defaultEffort: String
     /// Whether the backend has a user-selectable OS sandbox (Codex only).
     let supportsSandbox: Bool
+    /// Whether the model list comes from the installed runtime (Codex, Antigravity)
+    /// rather than the static `models` above (Claude). A discovering backend also
+    /// remembers the user's last model/effort pick as the default for the next
+    /// conversation, because there is no curated static default to fall back to.
+    let discoversModels: Bool
+    /// Whether web access can be turned off per conversation. Antigravity's
+    /// `search_web` cannot be gated, so its web access is always on.
+    let supportsWebToggle: Bool
+    /// Whether the "use connected apps, plugins, and MCP tools" opt-in is honored.
+    let supportsUserTools: Bool
+    /// Whether changing the model of a conversation that already has content
+    /// starts a fresh conversation (Codex: the model is thread-scoped), instead of
+    /// applying to the next turn of the same one (Claude, Antigravity).
+    let modelChangeStartsNewConversation: Bool
 }
 
 extension AgentProviderKind {
@@ -46,7 +60,11 @@ extension AgentProviderKind {
                           ("xHigh", "xhigh"), ("Max", "max")],
                 defaultModel: "opus",
                 defaultEffort: "high",
-                supportsSandbox: false)
+                supportsSandbox: false,
+                discoversModels: false,
+                supportsWebToggle: true,
+                supportsUserTools: true,
+                modelChangeStartsNewConversation: false)
         case .codex:
             return AgentBackendDescriptor(
                 displayName: "Codex",
@@ -54,7 +72,29 @@ extension AgentProviderKind {
                 efforts: [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("xHigh", "xhigh")],
                 defaultModel: nil,
                 defaultEffort: "medium",
-                supportsSandbox: true)
+                supportsSandbox: true,
+                discoversModels: true,
+                supportsWebToggle: true,
+                supportsUserTools: true,
+                modelChangeStartsNewConversation: true)
+        case .antigravity:
+            // Models come from ACP `configOptions` (discovered, like Codex) but
+            // switch live through `session/set_config_option` (like Claude).
+            // Thinking levels per agy 1.5.23; the runtime labels `xhigh` "Extra".
+            // Web is always on, the user's own Antigravity home is never loaded
+            // (user tools unsupported), and `agy --sandbox` is not an OS sandbox
+            // with Codex's semantics, so none of those controls apply.
+            return AgentBackendDescriptor(
+                displayName: "Antigravity",
+                models: [],
+                efforts: [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Extra", "xhigh")],
+                defaultModel: nil,
+                defaultEffort: "medium",
+                supportsSandbox: false,
+                discoversModels: true,
+                supportsWebToggle: false,
+                supportsUserTools: false,
+                modelChangeStartsNewConversation: false)
         }
     }
 

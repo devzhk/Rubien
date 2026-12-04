@@ -1506,8 +1506,9 @@ struct ChatSurfaceView: View {
             Picker("Backend", selection: Binding(
                 get: { session.providerKind },
                 set: { session.switchProvider(to: $0) })) {
-                Text("Claude Code").tag(AgentProviderKind.claude)
-                Text("Codex").tag(AgentProviderKind.codex)
+                ForEach(providerChoices, id: \.self) { kind in
+                    Text(kind.setupName).tag(kind)
+                }
             }
             .pickerStyle(.inline)
         } label: {
@@ -1532,6 +1533,13 @@ struct ChatSurfaceView: View {
         .help("Backend for this conversation — switching starts a new conversation on the other runtime")
     }
 
+    /// The enabled backends (a gated one is absent), plus the conversation's own
+    /// backend if it is hidden, so the picker always has a matching selection.
+    private var providerChoices: [AgentProviderKind] {
+        let enabled = AgentProviderKind.enabledCases
+        return enabled.contains(session.providerKind) ? enabled : enabled + [session.providerKind]
+    }
+
     private func providerPickerText(_ density: ControlRowDensity) -> Text {
         (Text(session.providerKind.displayName)
             .foregroundStyle(Color.primary.opacity(0.80))
@@ -1554,6 +1562,9 @@ struct ChatSurfaceView: View {
             return AssistantModelOptions.codexModelRows(
                 models: session.codexModels,
                 pinned: session.modelOverride)
+        case .antigravity:
+            // No discovered catalog yet: only the conversation's own pick.
+            return session.modelOverride.map { [(label: $0, value: Optional($0))] } ?? []
         }
     }
     private var effortChoices: [(label: String, value: String?)] {
@@ -1565,6 +1576,9 @@ struct ChatSurfaceView: View {
             return AssistantModelOptions.codexEffortRows(
                 governing: session.governingCodexModel,
                 includingCurrent: session.effortOverride)
+                .map { (label: $0.label, value: Optional($0.value)) }
+        case .antigravity:
+            return AssistantModelOptions.efforts(for: .antigravity)
                 .map { (label: $0.label, value: Optional($0.value)) }
         }
     }

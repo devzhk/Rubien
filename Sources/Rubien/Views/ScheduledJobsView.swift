@@ -628,7 +628,9 @@ private struct ScheduledJobEditor: View {
         components.minute = minute % 60
         _time = State(initialValue: Calendar.current.date(from: components) ?? Date())
         _isEnabled = State(initialValue: job?.isEnabled ?? true)
-        let defaultProvider = ScheduledJobProvider(RubienPreferences.assistantProvider)
+        // A default backend that cannot run scheduled jobs yet falls back to Claude.
+        let preferredProvider = ScheduledJobProvider(RubienPreferences.assistantProvider)
+        let defaultProvider: ScheduledJobProvider = preferredProvider.isSchedulable ? preferredProvider : .claude
         let initialProvider = job?.provider ?? defaultProvider
         _provider = State(initialValue: initialProvider)
         _model = State(initialValue: ScheduledJobEditorOptions.initialOverride(
@@ -690,10 +692,10 @@ private struct ScheduledJobEditor: View {
 
                 Section("Assistant") {
                     Picker("Provider", selection: $provider) {
-                        if !ScheduledJobProvider.knownCases.contains(provider) {
+                        if !ScheduledJobProvider.schedulableCases.contains(provider) {
                             Text(provider.displayName).tag(provider)
                         }
-                        ForEach(ScheduledJobProvider.knownCases, id: \.self) { provider in
+                        ForEach(ScheduledJobProvider.schedulableCases, id: \.self) { provider in
                             Text(provider.displayName).tag(provider)
                         }
                     }
@@ -932,7 +934,7 @@ private struct ScheduledJobEditor: View {
         switch provider {
         case .claude: RubienPreferences.assistantModel
         case .codex: RubienPreferences.assistantCodexModel ?? codexModels.first?.id ?? ""
-        case .unknown: ""
+        case .antigravity, .unknown: ""
         }
     }
 
@@ -940,7 +942,7 @@ private struct ScheduledJobEditor: View {
         switch provider {
         case .claude: RubienPreferences.assistantEffort
         case .codex: RubienPreferences.assistantCodexEffort
-        case .unknown: ""
+        case .antigravity, .unknown: ""
         }
     }
 }
@@ -993,7 +995,8 @@ enum ScheduledJobEditorOptions {
                 ))
             }
             return rows
-        case .unknown:
+        case .antigravity, .unknown:
+            // Not schedulable: show only the saved value.
             return [(label: current.isEmpty ? "Provider default" : current, value: current)]
         }
     }
@@ -1014,7 +1017,7 @@ enum ScheduledJobEditorOptions {
             let governing = codexModels.first(where: { $0.id == model })
             rows = AssistantModelOptions.codexEffortRows(governing: governing)
             unavailableLabel = governing.map { "not offered by \($0.displayName)" } ?? "saved value"
-        case .unknown:
+        case .antigravity, .unknown:
             return [(label: current.isEmpty ? "Provider default" : current, value: current)]
         }
         if current.isEmpty {

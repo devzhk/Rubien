@@ -1548,7 +1548,7 @@ struct AssistantConversationsList: ParsableCommand {
         abstract: "List locally saved Assistant conversations"
     )
 
-    @Option(help: "Provider: claude or codex") var provider: String?
+    @Option(help: "Provider: claude, codex, or antigravity") var provider: String?
     @Option(name: .customLong("reference-id"), help: "Limit results to one reference")
     var referenceId: Int64?
     @Option(name: .customLong("attachment-id"), help: "Limit results to one attachment UUID")
@@ -1568,9 +1568,9 @@ struct AssistantConversationsList: ParsableCommand {
         let parsedProvider: AssistantProvider?
         if let provider {
             do {
-                parsedProvider = try parseScheduledProvider(provider)
+                parsedProvider = try parseAssistantProvider(provider)
             } catch {
-                printJSONError("Invalid provider '\(provider)'. Use claude or codex.")
+                printJSONError("Invalid provider '\(provider)'. Use claude, codex, or antigravity.")
                 throw ExitCode.failure
             }
         } else {
@@ -1962,10 +1962,24 @@ func parseScheduledLocalTime(_ raw: String) throws -> Int {
     return hour * 60 + minute
 }
 
+/// Any provider this build recognizes (conversation filters).
+func parseAssistantProvider(_ raw: String) throws -> AssistantProvider {
+    let provider = AssistantProvider(rawValue: raw.lowercased())
+    guard provider.isSupported else {
+        throw ValidationError("Invalid provider '\(raw)'. Use claude, codex, or antigravity.")
+    }
+    return provider
+}
+
+/// A provider that can run scheduled jobs. A recognized provider that cannot
+/// run them yet gets its own error rather than "invalid".
 func parseScheduledProvider(_ raw: String) throws -> ScheduledJobProvider {
     let provider = ScheduledJobProvider(rawValue: raw.lowercased())
     guard provider.isSupported else {
         throw ValidationError("Invalid provider '\(raw)'. Use claude or codex.")
+    }
+    guard provider.isSchedulable else {
+        throw ValidationError("Provider '\(provider.rawValue)' cannot run scheduled jobs yet. Use claude or codex.")
     }
     return provider
 }

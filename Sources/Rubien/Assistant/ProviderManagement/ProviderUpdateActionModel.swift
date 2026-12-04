@@ -15,7 +15,16 @@ struct ProviderAutomaticUpdatePolicy: Codable, Equatable {
 final class ProviderUpdateActionModel: ObservableObject {
     static let codex = ProviderUpdateActionModel(provider: .codex)
     static let claude = ProviderUpdateActionModel(provider: .claude)
-    static func shared(_ provider: AgentProviderKind) -> ProviderUpdateActionModel { provider == .codex ? codex : claude }
+    /// Antigravity's own model. No maintenance plan exists for it yet, so
+    /// preparation reports the update as unsupported and nothing can run.
+    static let antigravity = ProviderUpdateActionModel(provider: .antigravity)
+    static func shared(_ provider: AgentProviderKind) -> ProviderUpdateActionModel {
+        switch provider {
+        case .codex: codex
+        case .claude: claude
+        case .antigravity: antigravity
+        }
+    }
     let provider: AgentProviderKind
     @Published private(set) var plan: ProviderMaintenancePlan?
     @Published private(set) var explanation: String?
@@ -59,7 +68,7 @@ final class ProviderUpdateActionModel: ObservableObject {
         self.home = home
         self.refreshed = refreshed
         self.idleSeconds = idleSeconds
-        self.override = override ?? { provider == .codex ? RubienPreferences.assistantCodexBinaryPath : RubienPreferences.assistantBinaryPath }
+        self.override = override ?? { provider.binaryPathOverride }
         self.discover = discover
     }
     private var selection: String? {
@@ -293,8 +302,11 @@ final class ProviderUpdateActionModel: ObservableObject {
             try Task.checkCancellation()
             let found = ProviderInstallation(state: .found, path: plan.launcher,
                 hint: plan.method == .npm ? .npm : .native, detail: nil)
+            guard let source = ProviderReleaseSource.source(provider: provider, hint: found.hint) else {
+                throw ProviderMutationError.unsupported("Release checks are unavailable for this installation. See the provider’s official instructions.")
+            }
             let snapshot = ProviderReleaseSnapshot(installedVersion: plan.previousVersion, availableVersion: plan.targetVersion,
-                source: ProviderReleaseSource.source(provider: provider, hint: found.hint)!, fingerprint: plan.fingerprint, checkedAt: Date())
+                source: source, fingerprint: plan.fingerprint, checkedAt: Date())
             let revalidated = try await ProviderMaintenancePlanner.make(provider: provider, installation: found,
                 snapshot: snapshot, home: home, run: run)
             guard revalidated == plan else { throw ProviderMutationError.changed }
@@ -308,14 +320,16 @@ final class ProviderUpdateActionModel: ObservableObject {
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("rubien-provider-" + UUID().uuidString)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 temporary = folder
-                let installer = ProviderInstallerPlan(provider: provider, directory: folder)
+                guard let installer = ProviderInstallerPlan(provider: provider, directory: folder) else {
+                    throw ProviderMutationError.unsupported("Rubien has no official updater for this installation. Use the provider’s update instructions.")
+                }
                 let download = try await run(.init(executable: "/usr/bin/curl", arguments: installer.downloadArguments,
                     environment: environment, directory: folder, timeout: 90, inheritedLock: action.descriptor))
                 guard download.exitCode == 0, !download.timedOut else { throw ProviderSetupError.download }
                 let script = try installer.inspectDownload()
                 downloadedScript = script
                 guard plan.unchanged(), try installer.inspectDownload() == script else { throw ProviderMutationError.changed }
-                executable = provider.installerShell
+                executable = installer.installer.shell
                 arguments = [installer.script.path]
             }
             let currentInstallation = await discover(provider, selected, home)

@@ -289,7 +289,7 @@ final class ProviderMaintenanceTests: XCTestCase {
         let model = ProviderUpdateActionModel(provider: .codex, root: actionRoot,
             home: root, override: { f.launcher.path }, discover: { _, _, _ in f.installation }, refreshed: {}, run: { request in
                 if request.executable == "/usr/bin/curl" {
-                    let installer = ProviderInstallerPlan(provider: .codex, directory: request.directory)
+                    let installer = try XCTUnwrap(ProviderInstallerPlan(provider: .codex, directory: request.directory))
                     XCTAssertEqual(request.arguments, installer.downloadArguments)
                     try script.write(to: installer.script, atomically: true, encoding: .utf8)
                     try "HTTP/2 200\r\n".write(to: installer.headers, atomically: true, encoding: .utf8)
@@ -313,7 +313,7 @@ final class ProviderMaintenanceTests: XCTestCase {
         let key = ProviderUpdateStore.key(provider: .codex, path: f.nativeRoot.path)
         let journal = try JSONSerialization.jsonObject(with: Data(contentsOf: actionRoot.appendingPathComponent(key + "/operation.json"))) as? [String: Any]
         XCTAssertEqual(journal?["scriptSHA256"] as? String, digest.get(), "Record the downloaded script's actual digest")
-        XCTAssertEqual(journal?["scriptSource"] as? String, AgentProviderKind.codex.installerURL.absoluteString)
+        XCTAssertEqual(journal?["scriptSource"] as? String, AgentProviderKind.codex.installerURL?.absoluteString)
     }
 
     @MainActor
@@ -323,7 +323,7 @@ final class ProviderMaintenanceTests: XCTestCase {
         let model = ProviderUpdateActionModel(provider: .codex, root: root.appendingPathComponent("actions"),
             home: root, override: { f.launcher.path }, discover: { _, _, _ in f.installation }, refreshed: {}, run: { request in
                 if request.executable == "/usr/bin/curl" {
-                    let installer = ProviderInstallerPlan(provider: .codex, directory: request.directory)
+                    let installer = try XCTUnwrap(ProviderInstallerPlan(provider: .codex, directory: request.directory))
                     try "<!doctype html><title>Unavailable</title>".write(to: installer.script, atomically: true, encoding: .utf8)
                     try "HTTP/2 200\r\n".write(to: installer.headers, atomically: true, encoding: .utf8)
                 } else { mutations.set(mutations.get() + 1) }

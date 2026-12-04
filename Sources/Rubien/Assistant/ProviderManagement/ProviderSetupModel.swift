@@ -8,7 +8,16 @@ import RubienCore
 final class ProviderSetupModel: ObservableObject {
     static let claude = ProviderSetupModel(provider: .claude)
     static let codex = ProviderSetupModel(provider: .codex)
-    static func shared(_ provider: AgentProviderKind) -> ProviderSetupModel { provider == .codex ? codex : claude }
+    /// Antigravity's own model: it has no installer or sign-in route yet, so
+    /// `canInstall`/`canSignIn` stay false and the probe reports it unavailable.
+    static let antigravity = ProviderSetupModel(provider: .antigravity)
+    static func shared(_ provider: AgentProviderKind) -> ProviderSetupModel {
+        switch provider {
+        case .claude: claude
+        case .codex: codex
+        case .antigravity: antigravity
+        }
+    }
 
     enum Activity: Equatable {
         case checking, downloading, installing, verifying, signingIn, observing(String)
@@ -66,17 +75,20 @@ final class ProviderSetupModel: ObservableObject {
         self.now = now
     }
 
-    var override: String? {
-        provider == .codex ? RubienPreferences.assistantCodexBinaryPath : RubienPreferences.assistantBinaryPath
-    }
+    var override: String? { provider.binaryPathOverride }
     var canCancel: Bool { activity == .downloading || activity == .signingIn }
-    var canInstall: Bool { activity == nil && installation?.canInstall == true }
+    var canInstall: Bool {
+        activity == nil && installation?.canInstall == true && provider.nativeInstaller != nil
+    }
     var canSignIn: Bool {
         activity == nil && installation?.state == .found && availability?.version != nil && availability?.isAuthenticated == false
+            && provider.loginArguments != nil
     }
-    var loginCommand: String {
+    /// nil when Rubien has no sign-in route for this provider.
+    var loginCommand: String? {
+        guard let arguments = provider.loginArguments else { return nil }
         let path = installation?.path ?? provider.setupBinary
-        return ProviderInstallerPlan.quote(path) + " " + provider.loginArguments.joined(separator: " ")
+        return ProviderInstallerPlan.quote(path) + " " + arguments.joined(separator: " ")
     }
 
     /// Automatic activation checks reuse a fresh snapshot; explicit Recheck and
@@ -160,7 +172,9 @@ final class ProviderSetupModel: ObservableObject {
     /// provider cleanup is `ProviderUpdateTermination`, which holds termination while
     /// updates finish. They stay separate: a sign-in can simply be ended.
     static func endSignInsForTermination() {
-        for model in [claude, codex] { model.endSignInForTermination() }
+        for provider in AgentProviderKind.managedInstallationProviders {
+            shared(provider).endSignInForTermination()
+        }
     }
 
     func install() {
@@ -192,12 +206,15 @@ final class ProviderSetupModel: ObservableObject {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
                 defer { try? FileManager.default.removeItem(at: directory) }
-                let plan = ProviderInstallerPlan(provider: provider, directory: directory)
+                guard let plan = ProviderInstallerPlan(provider: provider, directory: directory) else {
+                    throw ProviderSetupError.command("Rubien cannot install \(provider.setupName). Use its official instructions.")
+                }
+                let nativeRoot = home.appendingPathComponent(plan.installer.verifiedRoot)
                 concreteProcedure = plan.displayedProcedure
                 let env = environment(provider)
                 record.stage = "Downloading"
                 record.scriptPath = plan.script.path
-                record.sourceURL = provider.installerURL.absoluteString
+                record.sourceURL = plan.installer.url.absoluteString
                 try store.write(record)
                 let download = try await run(.init(executable: "/usr/bin/curl", arguments: plan.downloadArguments,
                     environment: env, directory: directory, timeout: 65, inheritedLock: lock.descriptor))
@@ -216,7 +233,7 @@ final class ProviderSetupModel: ObservableObject {
                 try store.write(record)
                 activity = .installing
                 let token = generation
-                let result = try await run(.init(executable: provider.installerShell, arguments: [plan.script.path],
+                let result = try await run(.init(executable: plan.installer.shell, arguments: [plan.script.path],
                     environment: env, directory: directory, timeout: 15 * 60, inheritedLock: lock.descriptor,
                     onOutput: { [weak self] output in
                         Task { @MainActor in
@@ -270,12 +287,8 @@ final class ProviderSetupModel: ObservableObject {
         await refresh(notice: message)
     }
 
-    private var nativeRoot: URL {
-        home.appendingPathComponent(provider == .codex ? ".codex/packages/standalone" : ".local/share/claude/versions")
-    }
-
     func signIn() {
-        guard canSignIn, let path = installation?.path else { return }
+        guard canSignIn, let path = installation?.path, let loginArguments = provider.loginArguments else { return }
         generation = UUID()
         activity = .signingIn
         message = nil
@@ -300,15 +313,21 @@ final class ProviderSetupModel: ObservableObject {
                     // Unlike an installer, the login gets no copy of the lock. It waits on the
                     // browser with no end of its own, so a copy would outlive Rubien and block
                     // sign-in everywhere. Rubien's own descriptor closes even if it crashes.
-                    let execute: @Sendable () async throws -> ProviderCommandResult = { [run, provider, home] in
-                        try await run(.init(executable: path, arguments: provider.loginArguments, environment: env,
+                    let execute: @Sendable () async throws -> ProviderCommandResult = { [run, home] in
+                        try await run(.init(executable: path, arguments: loginArguments, environment: env,
                             directory: home, timeout: 10 * 60, retainOutput: false))
                     }
                     let result: ProviderCommandResult
-                    if provider == .codex {
+                    switch provider {
+                    case .codex:
                         result = try await CodexProvider(executableOverride: override,
                             contentChannel: MCPContentChannel.resolveBundled(), shareAppServer: true).runSetupLogin(execute)
-                    } else { result = try await execute() }
+                    case .claude:
+                        result = try await execute()
+                    case .antigravity:
+                        // Unreachable: `loginArguments` is nil, so `canSignIn` is false.
+                        throw ProviderSetupError.command("Rubien cannot sign in to \(provider.setupName) yet.")
+                    }
                     guard result.exitCode == 0, !result.timedOut else {
                         throw ProviderSetupError.command(result.timedOut
                             ? "Sign-in timed out. Try again or use the Terminal command."
@@ -375,10 +394,14 @@ final class ProviderSetupModel: ObservableObject {
               await AssistantExecutionOwnership.shared.prepareIfNeededAsync(database: database) else {
             return .notFound(reason: "Assistant execution is owned by another Rubien process, or the library is unavailable.")
         }
-        if provider == .codex {
+        switch provider {
+        case .codex:
             return await CodexProvider(executableOverride: override, contentChannel: MCPContentChannel.resolveBundled(), shareAppServer: true).isAvailable()
+        case .claude:
+            return await ClaudeCodeProvider(executableOverride: override).isAvailable()
+        case .antigravity:
+            return .notFound(reason: AssistantProviderFactory.antigravityUnavailableReason)
         }
-        return await ClaudeCodeProvider(executableOverride: override).isAvailable()
     }
 }
 #endif

@@ -1105,7 +1105,11 @@ rubien-cli jobs delete <job-id>
 
 `--weekdays` accepts comma-separated weekday names (`mon` through `sun`) or
 `daily`, `weekdays`, and `weekends`. `--time` is a local 24-hour wall-clock time
-in `HH:mm` form. Providers are `claude` and `codex`. Creation also supports
+in `HH:mm` form. Providers are `claude` and `codex`; `antigravity` is a
+recognized provider but cannot run scheduled jobs yet, so `create`/`update`
+reject it with `Provider 'antigravity' cannot run scheduled jobs yet. Use claude
+or codex.` Any other value is `Invalid provider '<value>'. Use claude or codex.`
+Creation also supports
 `--model`, `--effort`, `--paused`, `--no-web-access`, and `--no-notify`.
 `jobs update` accepts the same definition fields; boolean values use explicit
 `true`/`false` options (`--enabled`, `--web-access`, and
@@ -1146,7 +1150,8 @@ rubien-cli assistant-conversations clear --before 2026-07-01T00:00:00Z --confirm
 rubien-cli assistant-conversations clear --confirm
 ```
 
-`list` accepts `--provider claude|codex`, `--reference-id`, `--attachment-id`, `--search`, and a
+`list` accepts `--provider claude|codex|antigravity` (anything else fails with
+`Invalid provider '<value>'. Use claude, codex, or antigravity.`), `--reference-id`, `--attachment-id`, `--search`, and a
 positive `--limit` (default 50). It returns conversation metadata, a bounded
 preview, and turn count. `--attachment-id` takes an attachment UUID and cannot be
 combined with `--reference-id`. Attachment-reader conversations have

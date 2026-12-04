@@ -669,6 +669,9 @@ struct RubienSettingsView: View {
         case .codex:
             defaultModel = RubienPreferences.assistantCodexModel ?? ""
             defaultEffort = RubienPreferences.assistantCodexEffort
+        case .antigravity:
+            defaultModel = RubienPreferences.assistantAntigravityModel ?? ""
+            defaultEffort = RubienPreferences.assistantAntigravityEffort
         }
     }
 
@@ -710,7 +713,12 @@ struct RubienSettingsView: View {
     /// user actually picks something.
     private var defaultModelSelection: Binding<String> {
         Binding(
-            get: { defaultProvider == .codex ? effectiveDefaultCodexModel : defaultModel },
+            get: {
+                switch defaultProvider {
+                case .codex: effectiveDefaultCodexModel
+                case .claude, .antigravity: defaultModel
+                }
+            },
             set: { defaultModel = $0 }
         )
     }
@@ -736,6 +744,7 @@ struct RubienSettingsView: View {
         switch defaultProvider {
         case .claude: RubienPreferences.assistantModel = value
         case .codex: RubienPreferences.assistantCodexModel = value.isEmpty ? nil : value
+        case .antigravity: RubienPreferences.assistantAntigravityModel = value.isEmpty ? nil : value
         }
     }
 
@@ -743,6 +752,7 @@ struct RubienSettingsView: View {
         switch defaultProvider {
         case .claude: RubienPreferences.assistantEffort = value
         case .codex: RubienPreferences.assistantCodexEffort = value
+        case .antigravity: RubienPreferences.assistantAntigravityEffort = value
         }
     }
 
@@ -776,19 +786,23 @@ struct RubienSettingsView: View {
     private var assistantConnectionSection: some View {
         Section {
             Picker(selection: $defaultProvider) {
-                Text(String(localized: "Claude Code", bundle: .module)).tag(AgentProviderKind.claude)
-                Text(String(localized: "Codex", bundle: .module)).tag(AgentProviderKind.codex)
+                ForEach(settingsProviderChoices, id: \.self) { kind in
+                    Text(settingsProviderLabel(kind)).tag(kind)
+                }
             } label: {
                 Text(String(localized: "Provider", bundle: .module))
             }
 
-            if defaultProvider == .codex {
+            switch defaultProvider {
+            case .codex:
                 ProviderSetupCard(model: .codex) { availability in
                     if availability?.isReady == true { loadCodexCatalog() }
                     else { codexCatalogLoadGeneration += 1; codexCatalogModels = [] }
                 }
-            } else {
+            case .claude:
                 ProviderSetupCard(model: .claude)
+            case .antigravity:
+                ProviderSetupCard(model: .antigravity)
             }
         } header: {
             Text(String(localized: "Connection", bundle: .module))
@@ -800,6 +814,30 @@ struct RubienSettingsView: View {
         }
     }
 
+    /// Enabled backends (a gated one is absent), plus the stored default if it is
+    /// hidden, so the Picker always has a matching selection.
+    private var settingsProviderChoices: [AgentProviderKind] {
+        let enabled = AgentProviderKind.enabledCases
+        return enabled.contains(defaultProvider) ? enabled : enabled + [defaultProvider]
+    }
+
+    private func settingsProviderLabel(_ kind: AgentProviderKind) -> String {
+        switch kind {
+        case .claude: String(localized: "Claude Code", bundle: .module)
+        case .codex: String(localized: "Codex", bundle: .module)
+        case .antigravity: String(localized: "Antigravity", bundle: .module)
+        }
+    }
+
+    /// Antigravity's discovered catalog arrives with its provider; until then the
+    /// picker offers only the stored pick, or the runtime's own default.
+    private var settingsAntigravityModelRows: [(label: String, value: String)] {
+        if defaultModel.isEmpty {
+            return [(label: String(localized: "Antigravity default", bundle: .module), value: "")]
+        }
+        return [(label: defaultModel, value: defaultModel)]
+    }
+
     private var assistantDefaultsSection: some View {
         Section {
             // Model/effort are the SELECTED backend's. Claude: static verified
@@ -808,12 +846,17 @@ struct RubienSettingsView: View {
             // stores nil until the user explicitly picks (spec §4.4). The selection
             // binding resolves that floating default to the first model for display.
             Picker(selection: defaultModelSelection) {
-                if defaultProvider == .codex {
+                switch defaultProvider {
+                case .codex:
                     ForEach(settingsCodexModelRows, id: \.value) {
                         Text($0.label).tag($0.value)
                     }
-                } else {
+                case .claude:
                     ForEach(AssistantModelOptions.models(for: .claude), id: \.value) {
+                        Text($0.label).tag($0.value)
+                    }
+                case .antigravity:
+                    ForEach(settingsAntigravityModelRows, id: \.value) {
                         Text($0.label).tag($0.value)
                     }
                 }
@@ -822,12 +865,17 @@ struct RubienSettingsView: View {
             }
 
             Picker(selection: $defaultEffort) {
-                if defaultProvider == .codex {
+                switch defaultProvider {
+                case .codex:
                     ForEach(settingsCodexEffortRows, id: \.value) {
                         Text($0.label).tag($0.value)
                     }
-                } else {
+                case .claude:
                     ForEach(AssistantModelOptions.efforts(for: .claude), id: \.value) {
+                        Text($0.label).tag($0.value)
+                    }
+                case .antigravity:
+                    ForEach(AssistantModelOptions.efforts(for: .antigravity), id: \.value) {
                         Text($0.label).tag($0.value)
                     }
                 }

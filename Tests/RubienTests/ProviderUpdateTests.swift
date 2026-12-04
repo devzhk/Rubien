@@ -326,6 +326,149 @@ final class ProviderUpdateTests: XCTestCase {
         XCTAssertNil(model.notice)
     }
 
+    // MARK: Antigravity identity (no setup, release, or maintenance facts yet)
+
+    func testReleaseSourcesArePerProviderAndAntigravityHasNone() {
+        let hints: [ProviderInstallation.MethodHint] = [.native, .homebrew, .npm, .unknown, .selectedPath, .notInstalled, .inaccessible]
+        XCTAssertEqual(hints.map { ProviderReleaseSource.source(provider: .codex, hint: $0) },
+                       [.codexNative, .codexHomebrew, .codexNPM, nil, nil, nil, nil])
+        XCTAssertEqual(hints.map { ProviderReleaseSource.source(provider: .claude, hint: $0) },
+                       [.claudeNative, .claudeHomebrew, .claudeNPM, nil, nil, nil, nil])
+        for hint in hints {
+            XCTAssertNil(ProviderReleaseSource.source(provider: .antigravity, hint: hint), hint.rawValue)
+        }
+    }
+
+    func testAntigravityHasNoInstallerSignInOrDocumentationFacts() throws {
+        XCTAssertEqual(AgentProviderKind.antigravity.setupName, "Antigravity")
+        XCTAssertEqual(AgentProviderKind.antigravity.setupBinary, "agy")
+        XCTAssertNil(AgentProviderKind.antigravity.nativeInstaller)
+        XCTAssertNil(AgentProviderKind.antigravity.installerURL)
+        XCTAssertNil(AgentProviderKind.antigravity.officialInstallCommand)
+        XCTAssertNil(AgentProviderKind.antigravity.installProcedure)
+        XCTAssertNil(AgentProviderKind.antigravity.loginArguments)
+        XCTAssertNil(AgentProviderKind.antigravity.setupDocumentationURL)
+        XCTAssertNil(ProviderInstallerPlan(provider: .antigravity, directory: directory))
+        XCTAssertTrue(AgentProviderKind.antigravity.setupCandidates(home: directory).isEmpty)
+
+        // Claude and Codex keep their published facts.
+        XCTAssertEqual(AgentProviderKind.claude.officialInstallCommand, "curl -fsSL https://claude.ai/install.sh | bash")
+        XCTAssertEqual(AgentProviderKind.codex.officialInstallCommand, "curl -fsSL https://chatgpt.com/codex/install.sh | sh")
+        XCTAssertEqual(AgentProviderKind.claude.loginArguments, ["auth", "login"])
+        XCTAssertEqual(AgentProviderKind.codex.loginArguments, ["login"])
+        XCTAssertEqual(AgentProviderKind.claude.nativeInstaller?.shell, "/bin/bash")
+        XCTAssertEqual(AgentProviderKind.codex.nativeInstaller?.shell, "/bin/sh")
+        XCTAssertEqual(AgentProviderKind.claude.nativeInstaller?.redirectHosts, ["claude.ai", "downloads.claude.ai"])
+        XCTAssertEqual(AgentProviderKind.codex.nativeInstaller?.redirectHosts, ["chatgpt.com", "releases.openai.com"])
+        XCTAssertEqual(AgentProviderKind.claude.nativeInstaller?.verifiedRoot, ".local/share/claude/versions")
+        XCTAssertEqual(AgentProviderKind.codex.nativeInstaller?.verifiedRoot, ".codex/packages/standalone")
+        XCTAssertEqual(AgentProviderKind.claude.setupCandidates(home: directory).first,
+                       directory.appendingPathComponent(".local/bin/claude").path)
+        XCTAssertEqual(AgentProviderKind.codex.setupCandidates(home: directory).first,
+                       directory.appendingPathComponent(".npm-global/bin/codex").path)
+        let procedure = try XCTUnwrap(AgentProviderKind.codex.installProcedure)
+        XCTAssertTrue(procedure.contains("CODEX_NON_INTERACTIVE=1 /bin/sh"))
+    }
+
+    @MainActor
+    func testSharedModelsArePerProviderAndAntigravityIsNotManaged() {
+        XCTAssertEqual(AgentProviderKind.managedInstallationProviders, [.codex, .claude])
+        for kind in AgentProviderKind.allCases {
+            XCTAssertEqual(ProviderUpdateModel.shared(kind).provider, kind)
+            XCTAssertEqual(ProviderUpdateActionModel.shared(kind).provider, kind)
+            XCTAssertEqual(ProviderSetupModel.shared(kind).provider, kind)
+        }
+        XCTAssertFalse(ProviderUpdateModel.shared(.antigravity) === ProviderUpdateModel.claude)
+        XCTAssertFalse(ProviderUpdateActionModel.shared(.antigravity) === ProviderUpdateActionModel.claude)
+        XCTAssertFalse(ProviderSetupModel.shared(.antigravity) === ProviderSetupModel.claude)
+    }
+
+    @MainActor
+    func testAntigravityReleaseCheckIsUnavailableAndNeverFetches() async throws {
+        let counter = ReleaseTestCounter()
+        for hint: ProviderInstallation.MethodHint in [.native, .npm, .homebrew] {
+            let model = try model(counter: counter, hint: hint, provider: .antigravity)
+            await model.check(manual: true)
+            XCTAssertNil(model.record.snapshot)
+            XCTAssertNil(model.notice)
+            XCTAssertEqual(model.detail, "Release checks are unavailable for this installation. See the provider’s official instructions.")
+        }
+        let calls = await counter.count
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testAntigravityHasNoMaintenancePlan() async throws {
+        let path = directory.appendingPathComponent("agy")
+        try Data("fixture".utf8).write(to: path)
+        let fingerprint = try XCTUnwrap(ProviderBinaryFingerprint.read(path.path))
+        let snapshot = ProviderReleaseSnapshot(installedVersion: "1.5.22", availableVersion: "1.5.23",
+            source: .claudeNative, fingerprint: fingerprint, checkedAt: Date())
+        for hint: ProviderInstallation.MethodHint in [.native, .npm, .homebrew] {
+            let installation = ProviderInstallation(state: .found, path: path.path, hint: hint, detail: nil)
+            do {
+                _ = try await ProviderMaintenancePlanner.make(provider: .antigravity, installation: installation,
+                    snapshot: snapshot, home: directory, run: { _ in
+                        XCTFail("No command may run for an unsupported provider")
+                        return ProviderCommandResult(exitCode: 1, timedOut: false, output: "", truncated: false)
+                    })
+                XCTFail("Expected no plan for \(hint.rawValue)")
+            } catch ProviderMutationError.unsupported {
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+    }
+
+    @MainActor
+    func testAntigravitySetupOffersNoInstallOrSignIn() async throws {
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("setup"))
+        let missing = ProviderSetupModel(provider: .antigravity, store: store, home: directory,
+            run: { _ in
+                XCTFail("No command may run for an unsupported provider")
+                return ProviderCommandResult(exitCode: 1, timedOut: false, output: "", truncated: false)
+            },
+            discover: { _, _ in .init(state: .missing, path: nil, hint: .notInstalled, detail: nil) },
+            probe: { _, _ in XCTFail("A missing installation is not probed"); return .notFound(reason: "") })
+        await missing.refresh()
+        XCTAssertEqual(missing.installation?.canInstall, true)
+        XCTAssertFalse(missing.canInstall)
+        XCTAssertNil(missing.loginCommand)
+        missing.install()
+        XCTAssertNil(missing.activity)
+
+        let signedOut = ProviderSetupModel(provider: .antigravity, store: store, home: directory,
+            discover: { _, _ in .init(state: .found, path: "/fake/agy", hint: .unknown, detail: nil) },
+            probe: { _, _ in .installedButUnauthenticated(version: "1.5.23", path: "/fake/agy", reason: "Sign in") })
+        await signedOut.refresh()
+        XCTAssertFalse(signedOut.canSignIn)
+        XCTAssertNil(signedOut.loginCommand)
+        signedOut.signIn()
+        XCTAssertNil(signedOut.activity)
+    }
+
+    /// The factory never hands Antigravity another backend's runtime: it gets a
+    /// stand-in that reports itself unavailable and fails any turn.
+    func testFactoryGivesAntigravityAnUnavailableProvider() async throws {
+        let provider = AssistantProviderFactory.make(.antigravity, contentChannel: nil)
+        XCTAssertEqual(provider.kind, .antigravity)
+        XCTAssertTrue(provider is UnavailableAgentProvider)
+        let availability = await provider.isAvailable()
+        XCTAssertFalse(availability.isInstalled)
+        XCTAssertFalse(availability.isReady)
+        XCTAssertEqual(availability.unavailableReason, AssistantProviderFactory.antigravityUnavailableReason)
+        var events = 0
+        do {
+            for try await _ in provider.send(turn: AgentTurnRequest(workspaceURL: directory, prompt: "hi")) { events += 1 }
+            XCTFail("An unavailable provider must not complete a turn")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError,
+                           .providerUnavailable(AssistantProviderFactory.antigravityUnavailableReason))
+        }
+        XCTAssertEqual(events, 0)
+        let catalog = await provider.availableModels()
+        XCTAssertNil(catalog)
+    }
+
     @MainActor
     private func model(counter: ReleaseTestCounter, clock: ProviderSetupTestClock = .init(),
                        hint: ProviderInstallation.MethodHint = .npm, installed: String = "0.153.4",

@@ -3,6 +3,9 @@ import Foundation
 import RubienCore
 
 enum AssistantProviderFactory {
+    static let antigravityUnavailableReason =
+        "Antigravity is not available in this version of Rubien."
+
     static func make(
         _ kind: AgentProviderKind,
         contentChannel: MCPContentChannel?,
@@ -11,17 +14,45 @@ enum AssistantProviderFactory {
         switch kind {
         case .claude:
             ClaudeCodeProvider(
-                executableOverride: RubienPreferences.assistantBinaryPath,
+                executableOverride: kind.binaryPathOverride,
                 contentChannel: contentChannel
             )
         case .codex:
             CodexProvider(
-                executableOverride: RubienPreferences.assistantCodexBinaryPath,
+                executableOverride: kind.binaryPathOverride,
                 contentChannel: contentChannel,
                 shareAppServer: shareCodexAppServer
             )
+        case .antigravity:
+            // No runtime yet. A stand-in that reports itself unavailable keeps
+            // every path (switch, History adoption, scheduled runs) on the normal
+            // "provider unavailable" route, never on another backend.
+            UnavailableAgentProvider(kind: kind, reason: antigravityUnavailableReason)
         }
     }
+}
+
+/// A backend this build cannot run. It reports `notFound` availability (so the
+/// conversation shows its unavailable state and send stays gated) and fails any
+/// turn that still reaches it with `AgentProviderError.providerUnavailable`.
+final class UnavailableAgentProvider: AgentProvider {
+    let kind: AgentProviderKind
+    let reason: String
+
+    init(kind: AgentProviderKind, reason: String) {
+        self.kind = kind
+        self.reason = reason
+    }
+
+    func isAvailable() async -> AgentAvailability { .notFound(reason: reason) }
+
+    func send(turn: AgentTurnRequest) -> AsyncThrowingStream<AgentEvent, Error> {
+        let error = AgentProviderError.providerUnavailable(reason)
+        return AsyncThrowingStream { $0.finish(throwing: error) }
+    }
+
+    func respondToApproval(id: String, _ decision: ApprovalDecision) {}
+    func cancel() {}
 }
 
 // MARK: - Production reader-session factory (Phase 2c)
@@ -133,6 +164,17 @@ enum ReaderChatSession {
                     autoApprove: autoApprove,
                     loadUserTools: loadUserTools,
                     codexSandbox: RubienPreferences.assistantCodexSandbox,
+                    promptOverride: promptOverride)
+            case .antigravity:
+                // Web is always on and the user's own tools are never loaded
+                // for this backend (descriptor capabilities), whatever the
+                // shared defaults say.
+                return AssistantConversationDefaults(
+                    model: RubienPreferences.assistantAntigravityModel,
+                    effort: RubienPreferences.assistantAntigravityEffort,
+                    webAccess: true,
+                    autoApprove: autoApprove,
+                    loadUserTools: false,
                     promptOverride: promptOverride)
             }
         }

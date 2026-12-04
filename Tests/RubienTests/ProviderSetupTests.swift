@@ -246,7 +246,7 @@ final class ProviderSetupTests: XCTestCase {
     }
 
     func testDownloadRejectsUntrustedRedirectsAndNonScript() throws {
-        let plan = ProviderInstallerPlan(provider: .codex, directory: directory)
+        let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .codex, directory: directory))
         try "#!/bin/sh\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
         try "HTTP/2 302\r\nLocation: https://example.com/payload\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try plan.validateDownload())
@@ -417,7 +417,7 @@ final class ProviderSetupTests: XCTestCase {
                 let executable = request.executable
                 await calls.record(executable)
                 if executable == "/usr/bin/curl" {
-                    let plan = ProviderInstallerPlan(provider: .codex, directory: request.directory)
+                    let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .codex, directory: request.directory))
                     try "#!/bin/sh\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
                     try "HTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
                 } else if executable == "/bin/sh" {

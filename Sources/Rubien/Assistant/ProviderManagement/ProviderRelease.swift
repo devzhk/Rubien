@@ -44,15 +44,26 @@ struct ProviderReleaseVersion: Comparable, Sendable {
 enum ProviderReleaseSource: String, Codable, Sendable {
     case codexNative, claudeNative, codexNPM, claudeNPM, codexHomebrew, claudeHomebrew
 
+    /// nil when no public release metadata describes this installation (an
+    /// unknown method, or a provider without a release source yet: Antigravity).
     static func source(provider: AgentProviderKind, hint: ProviderInstallation.MethodHint) -> Self? {
-        switch (provider, hint) {
-        case (.codex, .native): return .codexNative
-        case (.claude, .native): return .claudeNative
-        case (.codex, .npm): return .codexNPM
-        case (.claude, .npm): return .claudeNPM
-        case (.codex, .homebrew): return .codexHomebrew
-        case (.claude, .homebrew): return .claudeHomebrew
-        default: return nil
+        switch provider {
+        case .codex:
+            switch hint {
+            case .native: return .codexNative
+            case .npm: return .codexNPM
+            case .homebrew: return .codexHomebrew
+            case .unknown, .selectedPath, .notInstalled, .inaccessible: return nil
+            }
+        case .claude:
+            switch hint {
+            case .native: return .claudeNative
+            case .npm: return .claudeNPM
+            case .homebrew: return .claudeHomebrew
+            case .unknown, .selectedPath, .notInstalled, .inaccessible: return nil
+            }
+        case .antigravity:
+            return nil
         }
     }
 

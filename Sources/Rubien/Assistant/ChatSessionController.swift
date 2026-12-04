@@ -2737,25 +2737,51 @@ final class ChatSessionController: ObservableObject {
     /// and is NOT remembered here (its default lives in Settings). An explicit pick
     /// snaps effort to the model's own default when the catalog knows it (spec §3);
     /// a nil id (transient pre-seed / programmatic only) leaves effort alone.
+    ///
+    /// Both behaviors are descriptor capabilities, not backend checks:
+    /// `modelChangeStartsNewConversation` (Codex) and `discoversModels`, which
+    /// decides whether a pick is remembered (Codex, Antigravity).
     func selectModel(_ id: String?) {
         guard id != modelOverride else { return }
-        if providerKind == .codex, hasMessages {
+        let descriptor = providerKind.descriptor
+        if descriptor.modelChangeStartsNewConversation, hasMessages {
             guard !isStagingAttachments, !hasAttachmentRehomeFailure else { return }
-            RubienPreferences.assistantCodexModel = id  // remember the pick as the default
+            rememberDefaultModel(id)
             resetConversationState(attachments: .preserveAndRehome)
             liveSessionID = nil
             modelOverride = id
             snapEffortToModelDefault(id)
             beginFreshRubienConversation()
             hasMessages = true
-            renderNotice("_New conversation — Codex applies a model change to a fresh conversation._")
+            renderNotice("_New conversation — \(descriptor.displayName) applies a model change to a fresh conversation._")
             return
         }
-        if providerKind == .codex {
-            RubienPreferences.assistantCodexModel = id  // remember the pick as the default
-        }
+        rememberDefaultModel(id)
         modelOverride = id
         snapEffortToModelDefault(id)
+    }
+
+    /// A discovering backend remembers each model pick as its default for the
+    /// next conversation; a static-list backend (Claude) keeps its default in
+    /// Settings only.
+    private func rememberDefaultModel(_ id: String?) {
+        guard providerKind.descriptor.discoversModels else { return }
+        switch providerKind {
+        case .claude: break
+        case .codex: RubienPreferences.assistantCodexModel = id
+        case .antigravity: RubienPreferences.assistantAntigravityModel = id
+        }
+    }
+
+    /// The effort counterpart of `rememberDefaultModel`. An empty string is the
+    /// pref's unset fallback, so a nil pick is fine.
+    private func rememberDefaultEffort(_ value: String?) {
+        guard providerKind.descriptor.discoversModels else { return }
+        switch providerKind {
+        case .claude: break
+        case .codex: RubienPreferences.assistantCodexEffort = value ?? ""
+        case .antigravity: RubienPreferences.assistantAntigravityEffort = value ?? ""
+        }
     }
 
     /// The effort picker's setter. Sets the conversation's effort and, on Codex,
@@ -2766,9 +2792,7 @@ final class ChatSessionController: ObservableObject {
     /// (effort rides per-turn).
     func selectEffort(_ value: String?) {
         effortOverride = value
-        if providerKind == .codex {
-            RubienPreferences.assistantCodexEffort = value ?? ""
-        }
+        rememberDefaultEffort(value)
     }
 
     /// Seed a fresh/never-picked Codex conversation onto a concrete model (the first
