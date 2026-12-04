@@ -94,6 +94,7 @@ final class ScheduledJobRunnerTests: XCTestCase {
         let provider = ScheduledProviderStub(events: [
             .sessionStarted(sessionID: "scheduled-session"),
             .approvalRequested(id: "approval-1", toolName: "Bash", summary: "write"),
+            .assistantMessageCompleted(text: "Here are the papers, without writing anything."),
             .turnCompleted(usage: nil),
         ])
         let runner = ScheduledJobRunner(
@@ -109,6 +110,83 @@ final class ScheduledJobRunnerTests: XCTestCase {
         XCTAssertEqual(result.status, .succeeded)
         XCTAssertNil(result.failureKind)
         XCTAssertEqual(provider.decisions, ["approval-1": .deny])
+    }
+
+    @MainActor
+    func testDeniedApprovalWithoutAnAnswerFailsAsPermissionDenied() async throws {
+        let database = try AppDatabase(DatabaseQueue())
+        let claim = try makeClaim(database: database)
+        let provider = ScheduledProviderStub(events: [
+            .sessionStarted(sessionID: "scheduled-session"),
+            .approvalRequested(id: "approval-1", toolName: "Bash", summary: "write"),
+            .assistantDelta(text: " \n"),
+            .turnCompleted(usage: nil),
+        ])
+        let runner = ScheduledJobRunner(
+            database: database,
+            providerFactory: { _ in provider },
+            workspaceProvider: { FileManager.default.temporaryDirectory },
+            attributionStore: nil
+        )
+
+        let possibleResult = await runner.execute(claim)
+        let result = try XCTUnwrap(possibleResult)
+
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertEqual(result.failureKind, .permissionDenied)
+        XCTAssertEqual(provider.decisions, ["approval-1": .deny])
+        let turn = try await scheduledTurn(database, runID: claim.run.id)
+        XCTAssertEqual(turn.status, .succeeded, "the turn keeps the provider's clean finish")
+        XCTAssertNil(turn.failureKind)
+    }
+
+    @MainActor
+    func testPaperPresentationAfterADenialCountsAsAnAnswer() async throws {
+        let database = try AppDatabase(DatabaseQueue())
+        let claim = try makeClaim(database: database)
+        let group = ChatPaperGroup(items: [
+            ChatPaper(kind: .library, referenceId: 7, url: nil, title: "A paper", year: 2026, badge: "Library"),
+        ])
+        let provider = ScheduledProviderStub(events: [
+            .sessionStarted(sessionID: "scheduled-session"),
+            .toolDenied(name: "Bash", reason: "denied"),
+            .paperPresentation(callID: "paper-1", ordinal: 0, group: group),
+            .turnCompleted(usage: nil),
+        ])
+        let runner = ScheduledJobRunner(
+            database: database,
+            providerFactory: { _ in provider },
+            workspaceProvider: { FileManager.default.temporaryDirectory },
+            attributionStore: nil
+        )
+
+        let possibleResult = await runner.execute(claim)
+        let result = try XCTUnwrap(possibleResult)
+
+        XCTAssertEqual(result.status, .succeeded)
+        XCTAssertNil(result.failureKind)
+    }
+
+    @MainActor
+    func testRunWithoutADenialOrAnAnswerStillSucceeds() async throws {
+        let database = try AppDatabase(DatabaseQueue())
+        let claim = try makeClaim(database: database)
+        let provider = ScheduledProviderStub(events: [
+            .sessionStarted(sessionID: "scheduled-session"),
+            .turnCompleted(usage: nil),
+        ])
+        let runner = ScheduledJobRunner(
+            database: database,
+            providerFactory: { _ in provider },
+            workspaceProvider: { FileManager.default.temporaryDirectory },
+            attributionStore: nil
+        )
+
+        let possibleResult = await runner.execute(claim)
+        let result = try XCTUnwrap(possibleResult)
+
+        XCTAssertEqual(result.status, .succeeded)
+        XCTAssertNil(result.failureKind)
     }
 
     @MainActor
@@ -351,6 +429,44 @@ final class ScheduledJobRunnerTests: XCTestCase {
     }
 
     @MainActor
+    func testAntigravityDeniedCommandWithAnEmptyEndTurnFailsAsPermissionDenied() async throws {
+        let database = try AppDatabase(DatabaseQueue())
+        let claim = try makeClaim(database: database, provider: .antigravity)
+        let scratch = try makeScratch()
+        let workspace = scratch.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        // agy's observed shape: after a denied permission it ends the turn with
+        // `end_turn` and no text at all.
+        let command: [String: Any] = [
+            "toolCallId": "x1", "name": "run_command", "status": "pending",
+            "rawInput": ["CommandLine": "touch /tmp/x"],
+        ]
+        try JSONSerialization.data(withJSONObject: ["turn": ["steps": [
+            ["permission": command, "id": 1, "onDeny": [
+                ["update": ["sessionUpdate": "tool_call_update", "toolCallId": "x1", "status": "failed",
+                            "rawOutput": "user denied permission"]],
+            ]],
+        ]]]).write(to: workspace.appendingPathComponent("fake-agy.json"))
+        let provider = makeAntigravity(scratch: scratch)
+        let runner = ScheduledJobRunner(
+            database: database,
+            providerFactory: { $0 == .antigravity ? provider : nil },
+            workspaceProvider: { workspace },
+            attributionStore: nil
+        )
+
+        var events: [AgentEvent] = []
+        let possibleResult = await runner.execute(claim, onEvent: { events.append($0) })
+        await provider.shutdownAndWait()
+        let result = try XCTUnwrap(possibleResult)
+
+        XCTAssertTrue(events.contains(.toolDenied(
+            name: "run_command", reason: AntigravityEngine.scheduledDenialReason)))
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertEqual(result.failureKind, .permissionDenied)
+    }
+
+    @MainActor
     func testAntigravityRunWithUnisolatedToolsFailsToLaunch() async throws {
         let database = try AppDatabase(DatabaseQueue())
         let claim = try makeClaim(database: database, provider: .antigravity)
@@ -411,6 +527,15 @@ final class ScheduledJobRunnerTests: XCTestCase {
             provider: provider
         ))
         return try database.claimManualScheduledJob(id: job.id)
+    }
+
+    private func scheduledTurn(_ database: AppDatabase, runID: String) async throws -> AssistantTurn {
+        try await database.dbWriter.read { db in
+            let conversation = try XCTUnwrap(try AssistantConversation
+                .filter(Column("scheduledJobRunId") == runID).fetchOne(db))
+            return try XCTUnwrap(try AssistantTurn
+                .filter(Column("conversationId") == conversation.id).fetchOne(db))
+        }
     }
 
     private func waitUntil(
