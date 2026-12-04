@@ -117,6 +117,30 @@ final class ProviderMaintenanceTests: XCTestCase {
         _ = await process.wait()
         XCTAssertNotNil(try ProviderSetupLock(url: url))
     }
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT`: a later agent must not inherit an earlier
+    /// agent's stdin write end, or closing that stdin never delivers EOF while
+    /// the later agent lives.
+    func testSpawnedAgentsDoNotInheritEachOthersPipes() async throws {
+        let env = ["PATH": "/usr/bin:/bin"]
+        let first = try SpawnedAgentProcess.spawn(executablePath: "/bin/cat", arguments: [],
+            environment: env, workingDirectory: root.path)
+        let second = try SpawnedAgentProcess.spawn(executablePath: "/bin/cat", arguments: [],
+            environment: env, workingDirectory: root.path)
+        defer {
+            for process in [first, second] {
+                process.signalGroup(SIGKILL)
+                process.closeOutputHandles()
+            }
+        }
+        first.closeStdin()
+        let firstStatus = await first.wait(timeout: 1)
+        XCTAssertNotNil(firstStatus, "the first agent must see EOF while the second is alive")
+        XCTAssertEqual(firstStatus.flatMap(AgentProcessExit.code(fromWaitStatus:)), 0, "EOF, not a signal")
+        second.closeStdin()
+        let secondStatus = await second.wait(timeout: 1)
+        XCTAssertNotNil(secondStatus)
+    }
+
     func testCancelledTaskStillReapsExitedLeaderAndResidualChildren() async throws {
         let process = try SpawnedAgentProcess.spawn(executablePath: "/bin/sh",
             arguments: ["-c", "/bin/sleep 20 & exit 0"], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: root.path)

@@ -475,7 +475,14 @@ final class SpawnedAgentProcess: @unchecked Sendable {
         defer { posix_spawnattr_destroy(&attributes) }
         // Installers must not inherit a controlling terminal (closing stdin alone
         // still leaves /dev/tty available). A new session also owns a new group.
-        posix_spawnattr_setflags(&attributes, Int16(startsNewSession ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP))
+        //
+        // `POSIX_SPAWN_CLOEXEC_DEFAULT`: the child receives ONLY 0/1/2 (the dup2
+        // targets above) and the explicit `addinherit_np` descriptors. Without it
+        // every non-CLOEXEC descriptor in the app leaks in — including the pipe
+        // ends of other live agents — so a sibling keeps an earlier agent's stdin
+        // open and closing it never delivers EOF.
+        let groupFlag = startsNewSession ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP
+        posix_spawnattr_setflags(&attributes, Int16(groupFlag | POSIX_SPAWN_CLOEXEC_DEFAULT))
         if !startsNewSession { posix_spawnattr_setpgroup(&attributes, 0) }
 
         let argv = [executablePath] + arguments
