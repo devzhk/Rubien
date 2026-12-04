@@ -36,6 +36,9 @@ struct ACPJSONObject: @unchecked Sendable {
 /// "\r\n" is one grapheme and would never split.)
 struct ACPLineFramer {
     private var buffer = Data()
+    /// Bytes at the front of `buffer` already known to hold no LF, so a long
+    /// line arriving in many chunks is scanned once, not once per chunk.
+    private var scannedCount = 0
 
     init() {}
 
@@ -43,18 +46,28 @@ struct ACPLineFramer {
     mutating func append(_ chunk: Data) -> [String] {
         buffer.append(chunk)
         var lines: [String] = []
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            var line = buffer[buffer.startIndex..<newline]
+        var lineStart = buffer.startIndex
+        var searchStart = buffer.startIndex + scannedCount
+        while let newline = buffer[searchStart...].firstIndex(of: 0x0A) {
+            var line = buffer[lineStart..<newline]
             if line.last == 0x0D { line = line.dropLast() }
             lines.append(String(decoding: line, as: UTF8.self))
-            buffer.removeSubrange(buffer.startIndex...newline)
+            lineStart = newline + 1
+            searchStart = lineStart
         }
+        // One removal per chunk: removing each line as it is found would move
+        // the remainder once per line.
+        if lineStart > buffer.startIndex { buffer.removeSubrange(buffer.startIndex..<lineStart) }
+        scannedCount = buffer.count
         return lines
     }
 
     /// The unterminated remainder at EOF, if any.
     mutating func finish() -> String? {
-        defer { buffer.removeAll() }
+        defer {
+            buffer.removeAll()
+            scannedCount = 0
+        }
         var rest = buffer
         if rest.last == 0x0D { rest = rest.dropLast() }
         return rest.isEmpty ? nil : String(decoding: rest, as: UTF8.self)
@@ -894,6 +907,16 @@ struct ACPSessionInfo: Sendable, Equatable {
         }
         updatedAt = ACPProtocol.date(object["updatedAt"])
     }
+
+    /// The filesystem paths `cwd` may name: the listed string itself and its
+    /// decoded form. agy 1.5.23 lists `cwd` percent-encoded
+    /// (`/Users/x/Documents/Rubien%20Assistant`); a `file://` URL is decoded as a
+    /// URL. Compare a workspace against either, never the raw string alone.
+    var cwdPaths: [String] {
+        guard let cwd, !cwd.isEmpty else { return [] }
+        guard let decoded = ACPProtocol.decodedPath(listedCWD: cwd), decoded != cwd else { return [cwd] }
+        return [cwd, decoded]
+    }
 }
 
 /// A `session/list` page.
@@ -912,6 +935,16 @@ extension ACPProtocol {
         var params: [String: Any] = ["cwd": cwd]
         if let cursor { params["cursor"] = cursor }
         return params
+    }
+
+    /// A listed `cwd` as a plain filesystem path: a `file://` URL's path, else
+    /// the string percent-decoded. Nil when it cannot be decoded.
+    static func decodedPath(listedCWD cwd: String) -> String? {
+        if cwd.lowercased().hasPrefix("file://") {
+            guard let path = URL(string: cwd)?.path, !path.isEmpty else { return nil }
+            return path
+        }
+        return cwd.removingPercentEncoding
     }
 
     /// An ISO-8601 timestamp (with or without fractional seconds) or a number of
