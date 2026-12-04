@@ -270,6 +270,9 @@ actor AntigravitySessionRegistry {
 
     private struct Owner {
         let id: UUID
+        /// Identifies this claim, so a re-claim by the same owner during
+        /// another claimant's release is told apart from the claim released.
+        let claim = UUID()
         let release: Release
     }
 
@@ -282,8 +285,9 @@ actor AntigravitySessionRegistry {
     func claim(_ sessionID: String, ownerID: UUID, release: @escaping Release) async -> Bool {
         if let existing = owners[sessionID], existing.id != ownerID {
             guard await existing.release(sessionID) else { return false }
-            // The release ran outside this actor; someone else may have claimed.
-            if let current = owners[sessionID], current.id != existing.id, current.id != ownerID {
+            // The release ran outside this actor; whoever claimed meanwhile
+            // (the released owner included) keeps the session.
+            if let current = owners[sessionID], current.claim != existing.claim, current.id != ownerID {
                 return false
             }
         }
@@ -440,6 +444,12 @@ actor AntigravityEngine {
         var mapper: ACPTurnMapper
         var runtimeGeneration: Int?
         var sessionID: String?
+        /// The session this turn holds or is acquiring in the registry. Set
+        /// BEFORE `claim` (a release request can reach this engine before the
+        /// claim's own reply does) and kept until the turn retires: while it is
+        /// set, `releaseForAnotherOwner` refuses, so no other process can attach
+        /// the session during this turn's `session/resume`/`session/load`.
+        var claimedSessionID: String?
         var promptInFlight = false
         var cancelled = false
         var policyStopped = false
@@ -612,11 +622,22 @@ actor AntigravityEngine {
             emit(turn, .providerNotice(
                 "Antigravity isn’t signed in. Sign in from Settings → Assistant, or run `agy` in Terminal, choose Sign in with Google, then recheck."))
             emit(turn, .turnCompleted(outcome: .failed, usage: nil))
+            // The sign-in that follows happens in another process (ACP
+            // `authenticate` or Terminal); a process that cached the signed-out
+            // state must not serve the next turn.
+            await teardownRuntime()
         case ACPConnectionError.remote(let remote):
             emit(turn, .providerNotice("Antigravity reported an error: \(remote.message)"))
             emit(turn, .turnCompleted(outcome: .failed, usage: nil))
         case ACPConnectionError.closed(let notice):
-            if turn.cancelled || isShutDown {
+            if turn.policyStopped {
+                // The allowlist stopped the turn and agy never settled the
+                // cancel, so the process was reaped: still the policy outcome
+                // (its notice is already shown), not a crash.
+                for mapped in turn.mapper.finish(ACPPromptResult(stopReason: .cancelled, usage: nil)) {
+                    emit(turn, mapped.event, itemID: mapped.providerItemID)
+                }
+            } else if turn.cancelled || isShutDown {
                 emit(turn, .turnCompleted(outcome: .interrupted, usage: nil))
             } else {
                 emit(turn, .providerNotice(notice ?? "Antigravity stopped before the turn finished."))
@@ -645,6 +666,12 @@ actor AntigravityEngine {
         turn.retired = true
         turn.settleTask?.cancel()
         turn.continuation.finish()
+        // A claim whose attach never completed (or whose process is gone) is
+        // released; an attached session stays this engine's until it is
+        // detached, reaped, or released to another owner.
+        if let claimed = turn.claimedSessionID, runtime?.attachedSessionID != claimed {
+            await registry.relinquish(claimed, ownerID: ownerID)
+        }
         await answerPermissionsCancelled(turn)
         cancelledTokens.remove(turn.token)
         if self.turn === turn { self.turn = nil }
@@ -786,7 +813,13 @@ actor AntigravityEngine {
     private func ensureSession(_ turn: Turn, runtime: Runtime) async throws -> AttachedSession {
         let desired = turn.request.resumeSessionID.flatMap { $0.isEmpty ? nil : $0 }
         if let attached = runtime.attachedSessionID, desired == attached {
-            return AttachedSession(id: attached, attachedNow: false, fresh: false, notice: nil)
+            turn.claimedSessionID = attached
+            if await registry.owner(of: attached) == ownerID {
+                return AttachedSession(id: attached, attachedNow: false, fresh: false, notice: nil)
+            }
+            // Another owner holds it: this process must not keep writing to it.
+            // Close it here and claim it again below (busy if that owner is in a turn).
+            logger.error("session \(attached) was taken by another owner; reattaching")
         }
         if let previous = runtime.attachedSessionID {
             await detach(previous, runtime: runtime)
@@ -798,10 +831,14 @@ actor AntigravityEngine {
         var notice: String?
 
         if let desired {
+            turn.claimedSessionID = desired
             let claimed = await registry.claim(desired, ownerID: ownerID) { [weak self] sessionID in
                 await self?.releaseForAnotherOwner(sessionID) ?? true
             }
-            guard claimed else { throw AntigravityTurnFailure.busyElsewhere }
+            guard claimed else {
+                turn.claimedSessionID = nil
+                throw AntigravityTurnFailure.busyElsewhere
+            }
             let params = ACPProtocol.sessionAttachParams(sessionID: desired, cwd: cwd, mcpServers: servers)
             // Resume first: fast, no replay, seed and context kept (decision 5).
             do {
@@ -822,6 +859,7 @@ actor AntigravityEngine {
                 return AttachedSession(id: desired, attachedNow: true, fresh: false, notice: nil)
             } catch ACPConnectionError.remote(let error) where error.code == ACPRemoteError.sessionNotFound {
                 await registry.relinquish(desired, ownerID: ownerID)
+                turn.claimedSessionID = nil
                 notice = "Antigravity couldn’t find the earlier conversation, so this message starts a new one."
             }
         }
@@ -836,6 +874,7 @@ actor AntigravityEngine {
         guard let sessionID = setup.sessionID, !sessionID.isEmpty else {
             throw AntigravityTurnFailure.malformed("session/new without a session id")
         }
+        turn.claimedSessionID = sessionID
         _ = await registry.claim(sessionID, ownerID: ownerID) { [weak self] sessionID in
             await self?.releaseForAnotherOwner(sessionID) ?? true
         }
@@ -869,8 +908,10 @@ actor AntigravityEngine {
 
     /// Another provider instance wants `sessionID`. Reap this process (the only
     /// way to guarantee it no longer writes to the session) unless a turn is
-    /// using it.
+    /// using it, including a turn still claiming or attaching it, whose process
+    /// has not recorded the session as attached yet.
     private func releaseForAnotherOwner(_ sessionID: String) async -> Bool {
+        if let turn, !turn.retired, turn.claimedSessionID == sessionID { return false }
         guard let runtime, runtime.attachedSessionID == sessionID else { return true }
         if let turn, !turn.retired { return false }
         idleTask?.cancel()
@@ -1335,9 +1376,11 @@ actor AntigravityHistory {
             }
             for session in page.sessions where seen.insert(session.sessionID).inserted {
                 // `cwd` scopes the list server-side; re-check in case a release
-                // ignores it, as Codex's search does.
-                guard session.cwd.map({ Self.canonicalPath(URL(fileURLWithPath: $0)) == workspacePath }) ?? true
-                else { continue }
+                // ignores it, as Codex's search does. agy lists `cwd`
+                // percent-encoded, so match the listed or the decoded path.
+                guard session.cwd == nil || session.cwdPaths.contains(where: {
+                    Self.canonicalPath(URL(fileURLWithPath: $0)) == workspacePath
+                }) else { continue }
                 candidates.append(session)
             }
             cursor = page.nextCursor

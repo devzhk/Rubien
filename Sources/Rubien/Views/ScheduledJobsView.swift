@@ -607,6 +607,9 @@ private struct ScheduledJobEditor: View {
     @State private var catalogLoaded = false
     @State private var catalogAvailable = true
     @State private var catalogLoadGeneration = 0
+    /// Codex's last loaded catalog, kept across provider switches so switching
+    /// back to Codex shows it at once and seeds its first model.
+    @State private var codexCatalog: (models: [AgentModelInfo], available: Bool)?
     @State private var webAccess: Bool
     @State private var notifyOnCompletion: Bool
     @State private var notificationAuthorizationStatus: UNAuthorizationStatus?
@@ -780,16 +783,24 @@ private struct ScheduledJobEditor: View {
         .frame(width: 380, height: 650)
         .onChange(of: provider) { _, newProvider in
             // The catalog belongs to the previous provider; the task below loads
-            // the new one's.
-            discoveredModels = []
-            catalogLoaded = false
-            catalogAvailable = true
-            model = Self.defaultModel(for: newProvider)
+            // the new one's. Codex's last loaded catalog stays usable meanwhile
+            // (its behavior before Antigravity existed).
+            discoveredModels = newProvider == .codex ? codexCatalog?.models ?? [] : []
+            catalogLoaded = newProvider == .codex && codexCatalog != nil
+            catalogAvailable = newProvider == .codex ? codexCatalog?.available ?? true : true
+            model = Self.defaultModel(for: newProvider, codexModels: codexCatalog?.models ?? [])
             effort = Self.defaultEffort(for: newProvider)
             ensureEffortIsSupported()
         }
         .task(id: provider) {
-            guard provider == .codex || provider == .antigravity else { return }
+            guard ScheduledJobEditorOptions.loadsDiscoveredCatalog(
+                provider: provider, isEnabled: { $0.isEnabled })
+            else {
+                // A hidden provider (Antigravity behind its gate) never starts
+                // `agy`: the saved or default model is used.
+                if provider == .antigravity { catalogLoaded = true }
+                return
+            }
             await loadDiscoveredCatalog()
         }
         .task(id: notifyOnCompletion) {
@@ -919,6 +930,9 @@ private struct ScheduledJobEditor: View {
         discoveredModels = catalog.visibleModels
         catalogAvailable = catalog.fetchedOK
         catalogLoaded = true
+        if loadingProvider == .codex {
+            codexCatalog = (models: catalog.visibleModels, available: catalog.fetchedOK)
+        }
 
         guard provider == .codex, job == nil else { return }
         if model.isEmpty, let first = discoveredModels.first {
@@ -959,16 +973,20 @@ private struct ScheduledJobEditor: View {
         notificationAuthorizationStatus = settings.authorizationStatus
     }
 
-    /// A new job's model: the provider's remembered default, else empty (the
-    /// runtime's own default; a Codex job then seeds the first discovered model
-    /// once the catalog loads).
-    private static func defaultModel(for provider: ScheduledJobProvider) -> String {
-        switch provider {
+    /// A provider's starting model: its remembered default (see
+    /// `ScheduledJobEditorOptions.defaultModel`).
+    private static func defaultModel(
+        for provider: ScheduledJobProvider,
+        codexModels: [AgentModelInfo] = []
+    ) -> String {
+        let remembered: String? = switch provider {
         case .claude: RubienPreferences.assistantModel
-        case .codex: RubienPreferences.assistantCodexModel ?? ""
-        case .antigravity: RubienPreferences.assistantAntigravityModel ?? ""
-        case .unknown: ""
+        case .codex: RubienPreferences.assistantCodexModel
+        case .antigravity: RubienPreferences.assistantAntigravityModel
+        case .unknown: nil
         }
+        return ScheduledJobEditorOptions.defaultModel(
+            provider: provider, remembered: remembered, codexModels: codexModels)
     }
 
     private static func defaultEffort(for provider: ScheduledJobProvider) -> String {
@@ -991,6 +1009,36 @@ enum ScheduledJobEditorOptions {
     static func offeredProviders(isEnabled: (AgentProviderKind) -> Bool) -> [ScheduledJobProvider] {
         ScheduledJobProvider.schedulableCases.filter { provider in
             provider.agentProviderKind.map(isEnabled) ?? false
+        }
+    }
+
+    /// Whether the editor loads a discovered model catalog for `provider`. A
+    /// job may name Antigravity while its hidden gate is off (the CLI and the
+    /// scheduling tool accept it), and loading its catalog would start `agy`.
+    static func loadsDiscoveredCatalog(
+        provider: ScheduledJobProvider,
+        isEnabled: (AgentProviderKind) -> Bool
+    ) -> Bool {
+        switch provider {
+        case .codex: true
+        case .antigravity: isEnabled(.antigravity)
+        case .claude, .unknown: false
+        }
+    }
+
+    /// A provider's starting model in the editor: the remembered default, else
+    /// for Codex the first model of its last loaded catalog, else empty (the
+    /// runtime's own default; a new Codex job also seeds the first discovered
+    /// model once the catalog loads).
+    static func defaultModel(
+        provider: ScheduledJobProvider,
+        remembered: String?,
+        codexModels: [AgentModelInfo]
+    ) -> String {
+        switch provider {
+        case .codex: remembered ?? codexModels.first?.id ?? ""
+        case .claude, .antigravity: remembered ?? ""
+        case .unknown: ""
         }
     }
 

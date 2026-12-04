@@ -67,6 +67,7 @@ actor ACPConnection {
     private var exitNotice: String?
     private var closedWaiters: [CheckedContinuation<Void, Never>] = []
     private var finishedReading = false
+    private let readerStop = ReaderStop()
     private let logger = RubienLogger(subsystem: "com.rubien.assistant", category: "ACPConnection")
 
     private init(process: SpawnedAgentProcess, handlers: ACPConnectionHandlers) {
@@ -96,16 +97,20 @@ actor ACPConnection {
         started = true
 
         let (lines, continuation) = AsyncStream<String>.makeStream()
-        let stdoutHandle = process.stdoutHandle
-        // Blocking `read(2)` on a background thread: it returns whatever the pipe
-        // holds (`FileHandle.read(upToCount:)` waits for the full count or EOF,
-        // which would stall an interactive protocol). Framed by bytes so CRLF and
-        // split UTF-8 sequences decode exactly once.
+        let descriptor = process.stdoutHandle.fileDescriptor
+        let stop = readerStop
+        // `read(2)` on a background thread: it returns whatever the pipe holds
+        // (`FileHandle.read(upToCount:)` waits for the full count or EOF, which
+        // would stall an interactive protocol). Framed by bytes so CRLF and split
+        // UTF-8 sequences decode exactly once. The descriptor stays open until
+        // this reader has returned (`close()` waits for it), so a read can never
+        // land on a reused descriptor number.
         DispatchQueue.global(qos: .userInitiated).async {
             var framer = ACPLineFramer()
-            Self.readAvailable(stdoutHandle) { chunk in
+            Self.readAvailable(descriptor, stop: stop) { chunk in
                 for line in framer.append(chunk) { continuation.yield(line) }
             }
+            stop.readerReturned()
             if let rest = framer.finish() { continuation.yield(rest) }
             continuation.finish()
         }
@@ -124,15 +129,27 @@ actor ACPConnection {
         }
     }
 
-    /// Read until EOF or a read error, delivering each chunk as it arrives.
-    private static func readAvailable(_ handle: FileHandle, onChunk: (Data) -> Void) {
-        let descriptor = handle.fileDescriptor
+    /// Read until EOF, a read error, or `stop`, delivering each chunk as it
+    /// arrives. Waits in `poll(2)` on the pipe and the stop signal together, so a
+    /// stop wakes the reader without closing the descriptor under it.
+    private static func readAvailable(_ descriptor: Int32, stop: ReaderStop, onChunk: (Data) -> Void) {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
+        while !stop.isRequested {
+            var fds = [pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)]
+            if let wake = stop.wakeDescriptor {
+                fds.append(pollfd(fd: wake, events: Int16(POLLIN), revents: 0))
+            }
+            // Without a wake pipe, recheck the stop flag a few times a second.
+            let ready = Darwin.poll(&fds, nfds_t(fds.count), stop.wakeDescriptor == nil ? 100 : -1)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if ready == 0 || fds[0].revents == 0 { continue }
             let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
             if count > 0 {
                 onChunk(Data(buffer[0..<count]))
-            } else if count < 0, errno == EINTR {
+            } else if count < 0, errno == EINTR || errno == EAGAIN {
                 continue
             } else {
                 return
@@ -211,6 +228,12 @@ actor ACPConnection {
                 }
             }
         }
+        // The group is gone, so stdout normally reached EOF already. Stop the
+        // reader anyway (a descriptor that escaped the group could hold the pipe
+        // open), and close the output handles only once it has returned: closing
+        // under a reader between reads would let it read a reused descriptor.
+        readerStop.request()
+        if started { await readerStop.waitUntilReturned() }
         process.closeOutputHandles()
         if !started { finishedReading = true }
         await waitUntilReaderFinished()
@@ -296,6 +319,78 @@ actor ACPConnection {
         for (_, pending) in entries {
             pending.timeoutTask?.cancel()
             pending.continuation.resume(returning: .failure(error))
+        }
+    }
+}
+
+/// Stops the stdout reader without closing the descriptor it reads. A pipe
+/// whose write end `request()` closes wakes the reader's `poll(2)`; the reader
+/// owns and closes the read end. Each end is closed exactly once, by its owner.
+private final class ReaderStop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requested = false
+    private var returned = false
+    private var returnWaiters: [CheckedContinuation<Void, Never>] = []
+    private var wakeWrite: Int32 = -1
+    /// The read end, owned by the reader thread; -1 when no wake pipe exists.
+    private let wakeRead: Int32
+
+    init() {
+        var fds: [Int32] = [-1, -1]
+        if Darwin.pipe(&fds) == 0 {
+            _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+            _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
+            wakeRead = fds[0]
+            wakeWrite = fds[1]
+        } else {
+            wakeRead = -1
+        }
+    }
+
+    deinit {
+        // Neither end was handed off (the reader never ran or `request()` never
+        // came): close what is still owned here.
+        if wakeWrite >= 0 { _ = Darwin.close(wakeWrite) }
+        if wakeRead >= 0, !returned { _ = Darwin.close(wakeRead) }
+    }
+
+    var wakeDescriptor: Int32? { wakeRead >= 0 ? wakeRead : nil }
+
+    var isRequested: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return requested
+    }
+
+    func request() {
+        lock.lock()
+        requested = true
+        let descriptor = wakeWrite
+        wakeWrite = -1
+        lock.unlock()
+        if descriptor >= 0 { _ = Darwin.close(descriptor) }
+    }
+
+    /// Called by the reader thread once it will never read again.
+    func readerReturned() {
+        lock.lock()
+        returned = true
+        let waiters = returnWaiters
+        returnWaiters.removeAll()
+        lock.unlock()
+        if wakeRead >= 0 { _ = Darwin.close(wakeRead) }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func waitUntilReturned() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if returned {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                returnWaiters.append(continuation)
+                lock.unlock()
+            }
         }
     }
 }

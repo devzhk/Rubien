@@ -369,6 +369,80 @@ final class AntigravityProviderTests: XCTestCase {
         XCTAssertNotEqual(kill(firstPID, 0), 0, "the first process must be gone before the reattach")
     }
 
+    /// Decision 5 during the claim → `session/resume` window: the session is not
+    /// recorded as attached yet, but the claiming turn still refuses to give it
+    /// up, so exactly one process attaches and the other turn reports busy.
+    func testConcurrentAttachOfOneSessionAdmitsOneEngine() async throws {
+        let workspace = try makeWorkspace()
+        let registry = AntigravitySessionRegistry()
+        let opener = try makeProvider(registry: registry)
+        let opening = try await runTurn(opener, turn(workspace: workspace))
+        let session = try XCTUnwrap(opening.sessionID)
+        await opener.shutdownAndWait()
+        try writeConfig(["resumeDelayMs": 800], into: workspace)
+
+        let first = try makeProvider(registry: registry)
+        let second = try makeProvider(registry: registry)
+        async let firstEvents = runTurn(first, turn(workspace: workspace, resume: session))
+        async let secondEvents = runTurn(second, turn(workspace: workspace, resume: session))
+        let outcomes = try await [firstEvents, secondEvents]
+
+        let succeeded = outcomes.filter { $0.last == .turnCompleted(outcome: .succeeded, usage: $0.usage) }
+        let busy = outcomes.filter { events in
+            events.last == .turnCompleted(outcome: .failed, usage: nil)
+                && events.contains { if case .providerNotice(let text) = $0 { return text.contains("busy") }; return false }
+        }
+        XCTAssertEqual(succeeded.count, 1)
+        XCTAssertEqual(busy.count, 1)
+        let resumes = try readLog(in: workspace).filter { $0["method"] as? String == "session/resume" }
+        XCTAssertEqual(resumes.count, 1, "only one process attaches the session")
+        let winner = outcomes[0] == succeeded.first ? first : second
+        let winnerPID = await winner.processIDForTesting()
+        XCTAssertEqual(resumes.first?["pid"] as? Int, winnerPID.map(Int.init))
+        XCTAssertEqual(try requests(in: workspace, method: "session/prompt").count, 2, "the opening turn plus the winner")
+    }
+
+    /// An owner that claims the session again while another claimant's release
+    /// of it is in flight keeps it: the late claimant must not overwrite a claim
+    /// newer than the one it released.
+    func testRegistryKeepsAReclaimMadeDuringAnotherClaimantsRelease() async {
+        let registry = AntigravitySessionRegistry()
+        let first = UUID()
+        let second = UUID()
+        _ = await registry.claim("s", ownerID: first) { sessionID in
+            _ = await registry.claim(sessionID, ownerID: first) { _ in false }
+            return true
+        }
+        let secondClaimed = await registry.claim("s", ownerID: second) { _ in true }
+        XCTAssertFalse(secondClaimed)
+        let owner = await registry.owner(of: "s")
+        XCTAssertEqual(owner, first)
+    }
+
+    /// A History transcript load that arrives while a turn is still attaching
+    /// the session is refused (busy, not admitted) instead of reaping the turn.
+    func testHistoryTranscriptDuringAnotherEnginesAttachIsBusy() async throws {
+        let workspace = try makeWorkspace()
+        let registry = AntigravitySessionRegistry()
+        let opener = try makeProvider(registry: registry)
+        let opening = try await runTurn(opener, turn(workspace: workspace))
+        let session = try XCTUnwrap(opening.sessionID)
+        await opener.shutdownAndWait()
+        try writeConfig(["resumeDelayMs": 1500], into: workspace)
+
+        let provider = try makeProvider(registry: registry)
+        let window = try makeProvider(home: try makeHome(), registry: registry)
+        let running = Task { try await self.runTurn(provider, self.turn(workspace: workspace, resume: session)) }
+        try await waitUntil { (try? self.requests(in: workspace, method: "session/resume").count) == 1 }
+
+        let result = await window.sessionTranscriptResult(sessionID: session, workspaceURL: workspace)
+
+        XCTAssertFalse(result.wasAdmitted, "the session is being attached by a turn")
+        XCTAssertEqual(try requests(in: workspace, method: "session/load").count, 0)
+        let events = try await running.value
+        XCTAssertEqual(events.last, .turnCompleted(outcome: .succeeded, usage: events.usage))
+    }
+
     // MARK: Failures
 
     /// `-32000` sets the signed-out state shared with the setup card
@@ -433,6 +507,56 @@ final class AntigravityProviderTests: XCTestCase {
         XCTAssertTrue(next.contains(.assistantMessageCompleted(text: "recovered")))
     }
 
+    /// A process that answered `-32000` may cache the signed-out state; the
+    /// sign-in happens elsewhere, so the next turn must run in a new process.
+    func testAuthenticationRequiredReapsTheProcessSoTheNextTurnStartsANewOne() async throws {
+        let workspace = try makeWorkspace()
+        try writeConfig(["promptError": ["code": -32000, "message": "Authentication required"]], into: workspace)
+        let provider = try makeProvider(home: try makeScratchDirectory("agy auth reap home"))
+
+        let failed = try await runTurn(provider, turn(workspace: workspace))
+        XCTAssertEqual(failed.last, .turnCompleted(outcome: .failed, usage: nil))
+        let firstPID = try XCTUnwrap(try readLog(in: workspace).first?["pid"] as? Int)
+        let afterFailure = await provider.processIDForTesting()
+        XCTAssertNil(afterFailure, "the signed-out process is not kept")
+        XCTAssertNotEqual(kill(pid_t(firstPID), 0), 0)
+
+        try writeConfig([:], into: workspace)
+        let next = try await runTurn(provider, turn(workspace: workspace, resume: failed.sessionID))
+        XCTAssertEqual(next.last, .turnCompleted(outcome: .succeeded, usage: next.usage))
+        let nextPID = await provider.processIDForTesting()
+        XCTAssertNotNil(nextPID)
+        XCTAssertNotEqual(nextPID.map(Int.init), firstPID)
+    }
+
+    /// The allowlist stopped the turn but agy never answered `session/cancel`,
+    /// so the settle timeout reaps the process: the turn still ends with the
+    /// policy outcome (interrupted, or failed when scheduled), not a crash.
+    func testPolicyStopThatNeverSettlesEndsWithThePolicyOutcome() async throws {
+        for (mode, expected) in [(AgentExecutionMode.interactive, AgentTurnOutcome.interrupted), (.scheduled, .failed)] {
+            let workspace = try makeWorkspace()
+            try writeConfig(["ignoreCancel": true, "turn": ["steps": [
+                ["text": "I'll set a timer."],
+                ["update": ["sessionUpdate": "tool_call", "toolCallId": "call_s", "name": "schedule",
+                            "status": "in_progress", "rawInput": ["Seconds": 60]]],
+                ["hang": true],
+            ]]], into: workspace)
+            let provider = try makeProvider(cancelSettleTimeout: 0.3)
+
+            let events = try await runTurn(provider, turn(workspace: workspace, mode: mode))
+
+            XCTAssertEqual(events.last, .turnCompleted(outcome: expected, usage: nil), "\(mode)")
+            let notices = events.compactMap { event -> String? in
+                if case .providerNotice(let text) = event { return text }; return nil
+            }
+            XCTAssertEqual(notices.count, 1, "only the policy notice: \(notices)")
+            XCTAssertTrue(notices.first?.contains("`schedule`") == true)
+            XCTAssertTrue(events.contains(.assistantMessageCompleted(text: "I'll set a timer.")))
+            let reaped = await provider.processIDForTesting()
+            XCTAssertNil(reaped, "the unsettled process was reaped")
+        }
+    }
+
     // MARK: Attachments
 
     func testAttachmentsBecomeImageAndEmbeddedResourceBlocks() async throws {
@@ -491,6 +615,67 @@ final class AntigravityProviderTests: XCTestCase {
         XCTAssertNotEqual(kill(pid, 0), 0)
         let afterShutdown = await provider.processIDForTesting()
         XCTAssertNil(afterShutdown)
+    }
+
+    /// Closing stdin reaches agy as EOF even while a later-spawned agent lives
+    /// (it must not hold the earlier one's pipe), so `close()` never waits out
+    /// its grace period and falls back to signals.
+    func testClosingAConnectionExitsByEOFWhileASiblingLives() async throws {
+        let workspace = try makeWorkspace()
+        let handlers = ACPConnectionHandlers(notification: { _, _ in }, request: { _, _, _ in })
+        func open() async throws -> ACPConnection {
+            let connection = try ACPConnection.spawn(
+                executablePath: fakeAgyPath, arguments: ["acp"],
+                environment: AntigravityInvocation.environment(
+                    binaryDirectory: (fakeAgyPath as NSString).deletingLastPathComponent),
+                workingDirectory: workspace.path, handlers: handlers)
+            await connection.start()
+            _ = try await connection.request("initialize", params: [:], timeout: 10)
+            return connection
+        }
+        let first = try await open()
+        let sibling = try await open()
+
+        let started = Date()
+        await first.close()
+        let elapsed = Date().timeIntervalSince(started)
+        await sibling.close()
+
+        XCTAssertLessThan(elapsed, ACPConnection.closeGrace / 2, "closed by EOF, not by the signal fallback")
+        XCTAssertNotEqual(kill(first.pid, 0), 0)
+        XCTAssertNotEqual(kill(sibling.pid, 0), 0)
+    }
+
+    /// A helper that left the process group still holds stdout open, so the
+    /// reader never sees EOF: `close()` stops the reader itself (without closing
+    /// the descriptor under it) and returns once the agent is reaped.
+    func testCloseStopsTheReaderWhenAnEscapedHelperHoldsStdout() async throws {
+        let workspace = try makeWorkspace()
+        let pidFile = workspace.appendingPathComponent("helper.pid")
+        let script = """
+            python3 -c "import os, time; os.setsid(); time.sleep(30)" &
+            echo $! > '\(pidFile.path)'
+            exec cat
+            """
+        let connection = try ACPConnection.spawn(
+            executablePath: "/bin/sh", arguments: ["-c", script],
+            environment: ["PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"],
+            workingDirectory: workspace.path,
+            handlers: ACPConnectionHandlers(notification: { _, _ in }, request: { _, _, _ in }))
+        await connection.start()
+        try await waitUntil { FileManager.default.fileExists(atPath: pidFile.path) }
+        try await Task.sleep(for: .milliseconds(200))
+        let helper = pid_t(try String(contentsOf: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        defer { if helper > 0 { kill(helper, SIGKILL) } }
+        XCTAssertGreaterThan(helper, 0)
+        XCTAssertEqual(kill(helper, 0), 0, "the escaped helper is alive and holds stdout")
+
+        let started = Date()
+        await connection.close()
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), ACPConnection.closeGrace)
+        XCTAssertNotEqual(kill(connection.pid, 0), 0)
     }
 
     func testIdleProcessIsReaped() async throws {
@@ -566,6 +751,30 @@ final class AntigravityProviderTests: XCTestCase {
         XCTAssertEqual(try requests(in: workspace, method: "session/load").count, 0, "an unscoped listing loads nothing")
         let turnProcess = await provider.processIDForTesting()
         XCTAssertNil(turnProcess, "History never starts the turn process")
+    }
+
+    /// Live agy 1.5.23 lists `cwd` percent-encoded; the default Home workspace
+    /// (`~/Documents/Rubien Assistant`) has a space, so a raw comparison dropped
+    /// every conversation.
+    func testHistoryMatchesAPercentEncodedOrFileURLWorkspaceWithASpace() async throws {
+        let workspace = try makeScratchDirectory("Rubien Assistant")
+        XCTAssertTrue(workspace.path.contains(" "))
+        let encoded = try XCTUnwrap(workspace.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
+        XCTAssertNotEqual(encoded, workspace.path)
+        try writeConfig(["sessions": [
+            ["sessionId": "s-encoded", "cwd": encoded, "title": "Encoded", "updatedAt": "2026-12-04T07:38:40Z"],
+            ["sessionId": "s-url", "cwd": workspace.absoluteString, "title": "URL", "updatedAt": "2026-12-03T07:38:40Z"],
+            ["sessionId": "s-raw", "cwd": workspace.path, "title": "Raw", "updatedAt": "2026-12-02T07:38:40Z"],
+            ["sessionId": "s-other", "cwd": "/Users/x/Documents/Other%20Folder", "title": "Other",
+             "updatedAt": "2026-12-05T07:38:40Z"],
+        ]], into: workspace)
+        let provider = try makeProvider(home: try makeHome())
+
+        let result = await provider.recentSessionsResult(
+            workspaceURL: workspace, limit: 10, referenceID: nil, deadline: nil)
+
+        XCTAssertNil(result.failureMessage)
+        XCTAssertEqual(result.sessions.map(\.id), ["s-encoded", "s-url", "s-raw"])
     }
 
     func testHistoryWithoutListCapabilityOrHomeIsEmpty() async throws {
@@ -844,7 +1053,8 @@ final class AntigravityProviderTests: XCTestCase {
         home: URL? = nil,
         channel: MCPContentChannel? = nil,
         registry: AntigravitySessionRegistry = AntigravitySessionRegistry(),
-        idleTimeout: Duration = .seconds(60)
+        idleTimeout: Duration = .seconds(60),
+        cancelSettleTimeout: TimeInterval = AntigravityEngine.defaultCancelSettleTimeout
     ) throws -> AntigravityProvider {
         let scratch = try makeScratchDirectory("agy provider")
         let provider = AntigravityProvider(
@@ -853,6 +1063,7 @@ final class AntigravityProviderTests: XCTestCase {
             home: home ?? scratch.appendingPathComponent("home"),
             idleTimeout: idleTimeout,
             requestTimeout: 10,
+            cancelSettleTimeout: cancelSettleTimeout,
             sessionRegistry: registry,
             modelCatalog: AntigravityModelCatalog(storeURL: nil),
             maintenanceStore: ProviderSetupStore(root: scratch.appendingPathComponent("ProviderManagement")))

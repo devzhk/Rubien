@@ -27,6 +27,31 @@ final class ACPProtocolTests: XCTestCase {
         XCTAssertEqual(framer.append(Data(bytes[1...])), ["⚠ ok"])
     }
 
+    /// A multi-megabyte frame arriving in 64 KB chunks: one line, intact, with
+    /// lines before and after it in the same chunks (the scan offset carries over).
+    func testFramerReassemblesALongLineAcrossManyChunks() {
+        var framer = ACPLineFramer()
+        let long = String(repeating: "abcdefgh", count: 512 * 1024)  // 4 MiB
+        let stream = Data("first\r\n\(long)\r\nlast\n".utf8)
+        var lines: [String] = []
+        var offset = 0
+        while offset < stream.count {
+            let end = min(offset + 64 * 1024, stream.count)
+            lines += framer.append(stream.subdata(in: offset..<end))
+            offset = end
+        }
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(lines.first, "first")
+        XCTAssertEqual(lines[1].utf8.count, long.utf8.count)
+        XCTAssertTrue(lines[1] == long)
+        XCTAssertEqual(lines.last, "last")
+        XCTAssertNil(framer.finish())
+        // A CR split from its LF by a chunk boundary is still trimmed.
+        XCTAssertEqual(framer.append(Data("x\r".utf8)), [])
+        XCTAssertEqual(framer.append(Data("\ny".utf8)), ["x"])
+        XCTAssertEqual(framer.finish(), "y")
+    }
+
     func testTranscriptLinesNormalizeCRLF() {
         XCTAssertEqual(ACPProtocol.lines(in: "a\r\nb\n\r\nc"), ["a", "b", "c"])
     }
@@ -378,6 +403,21 @@ final class ACPProtocolTests: XCTestCase {
         XCTAssertEqual(ACPProtocol.sessionListParams(cwd: "/w", cursor: nil) as NSDictionary, ["cwd": "/w"])
         XCTAssertEqual(ACPProtocol.sessionListParams(cwd: "/w", cursor: "5") as NSDictionary,
                        ["cwd": "/w", "cursor": "5"])
+    }
+
+    /// agy 1.5.23 lists `cwd` percent-encoded (`Rubien%20Assistant`); a `file://`
+    /// URL decodes as a URL. Both the listed and the decoded path are candidates.
+    func testListedCWDDecodesPercentEncodingAndFileURLs() {
+        let encoded = ACPSessionInfo(json: ["sessionId": "a", "cwd": "/Users/x/Documents/Rubien%20Assistant"])
+        XCTAssertEqual(encoded?.cwdPaths, ["/Users/x/Documents/Rubien%20Assistant", "/Users/x/Documents/Rubien Assistant"])
+        let url = ACPSessionInfo(json: ["sessionId": "b", "cwd": "file:///Users/x/Documents/Rubien%20Assistant"])
+        XCTAssertEqual(url?.cwdPaths.last, "/Users/x/Documents/Rubien Assistant")
+        let plain = ACPSessionInfo(json: ["sessionId": "c", "cwd": "/Users/x/Documents/Rubien Assistant"])
+        XCTAssertEqual(plain?.cwdPaths, ["/Users/x/Documents/Rubien Assistant"])
+        XCTAssertEqual(ACPSessionInfo(json: ["sessionId": "d", "cwd": "/w/100%"])?.cwdPaths, ["/w/100%"],
+                       "an undecodable path is kept as listed")
+        XCTAssertEqual(ACPSessionInfo(json: ["sessionId": "e"])?.cwdPaths, [])
+        XCTAssertEqual(ACPProtocol.decodedPath(listedCWD: "FILE:///tmp/a%20b"), "/tmp/a b")
     }
 
     func testStrippingTheContextBlockLeavesOnlyTheUsersWords() {

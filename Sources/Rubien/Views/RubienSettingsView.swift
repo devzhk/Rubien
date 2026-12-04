@@ -972,7 +972,13 @@ struct RubienSettingsView: View {
         } header: {
             Text(String(localized: "Permissions", bundle: .module))
         } footer: {
-            Text(String(localized: "Applies to new conversations. Your agent rules apply, so Rubien may not ask first when connected tools are enabled.", bundle: .module))
+            // Antigravity loads no user tools or agent rules (decision 6), so the
+            // agent-rules caveat applies only to providers that can load them.
+            if defaultProvider.descriptor.supportsUserTools {
+                Text(String(localized: "Applies to new conversations. Your agent rules apply, so Rubien may not ask first when connected tools are enabled.", bundle: .module))
+            } else {
+                Text(String(localized: "Applies to new conversations.", bundle: .module))
+            }
         }
     }
 

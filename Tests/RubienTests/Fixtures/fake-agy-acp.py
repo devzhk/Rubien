@@ -19,6 +19,10 @@ Config keys (all optional):
   systemPromptAppend (bool, default true)   advertise the seed key in initialize
   sessionId (str)                           id for session/new (default "sess-<n>")
   newError / resumeError / loadError / promptError  {code, message}
+  resumeDelayMs (int)                       wait before answering session/resume
+                                            (the main loop blocks meanwhile)
+  ignoreCancel (bool)                       never act on session/cancel, so a
+                                            hanging prompt never settles
   configError {configId: {code, message}}   reject one set_config_option
   defaultModel (default "gemini-4-neon"), defaultThought (default "high")
   replay [updates]                          session/update payloads sent before
@@ -262,7 +266,7 @@ def main():
              "method": method, "id": req_id, "params": params})
         cfg = config()
         if req_id is None:
-            if method == "session/cancel":
+            if method == "session/cancel" and not cfg.get("ignoreCancel"):
                 with STATE_LOCK:
                     CANCELLED.add(params.get("sessionId"))
             continue
@@ -292,6 +296,8 @@ def main():
             SESSIONS.pop(session_id, None)
             respond(req_id, {"sessionId": session_id, "configOptions": config_options(session_id)})
         elif method in ("session/resume", "session/load"):
+            if method == "session/resume" and cfg.get("resumeDelayMs"):
+                time.sleep(cfg["resumeDelayMs"] / 1000.0)
             error = cfg.get("resumeError" if method == "session/resume" else "loadError")
             if error:
                 respond_error(req_id, error)
