@@ -46,23 +46,48 @@ Verified live with a scratch Rubien library (one reference) and a throwaway work
 | Web off (not used; see Contract) | A custom agent (`<gemini-dir>/config/agents/<name>/agent.md`, selected with `agy acp --agent <name>`) with a `tools:` allowlist removes `search_web`. Listing MCP tools (or `call_mcp_tool`) in `tools:` fails with `not found in registry`, **reported as assistant text with `end_turn`**. Declaring the Rubien server in the agent's own `mcpServers` frontmatter works; calls then arrive as `call_mcp_tool {ServerName, ToolName, Arguments}` with `kind: execute`. |
 | Default tools | `read_file`, `run_command`, `write_file`, `edit_file`, `search_web`, `ask_question`, `manage_task`, `update_steps`, `send_message`, `schedule`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `run_workflow`, `swarm`, `call_mcp_tool`, `list_resources`, `read_resource`. `manage_task`, `list_resources`, `read_resource` stay present under an allowlist. |
 | Models | Gemini 4 Neon/Carbon/Hydrogen, orchestrator variants, and Claude Opus/Sonnet 5.5 through Antigravity; thinking levels `low`, `medium`, `high`, `xhigh` (label "Extra"). |
-| Updates | `agy` self-updates in the background; its lock and debounce marker live under `<gemini-dir>/antigravity-cli/updater/`, and `AGY_CLI_DISABLE_AUTO_UPDATE=true` opts out. Official installer: `curl -fsSL https://antigravity.google/cli/install.sh | bash` into `~/.local/bin/agy`. Releases ship almost daily (1.5.21–1.5.23 in three days). The updater checks at most every 15 minutes, calls an undocumented Cloud Run service, keeps the replaced binary as `agy.<n>.old`, and writes its result to `antigravity-cli/updater/update_status.json`. `agy update` takes no flags, so there is no check-only mode. The public changelog's first `## x.y.z` heading named the installed version. |
+| Updates | `agy` self-updates in the background; its lock and debounce marker live under `<gemini-dir>/antigravity-cli/updater/`, and `AGY_CLI_DISABLE_AUTO_UPDATE=true` opts out. Official installer: `curl -fsSL https://antigravity.google/cli/install.sh | bash` into `~/.local/bin/agy`. Releases ship almost daily (1.5.21–1.5.23 in three days). The updater checks at most every 15 minutes, calls an undocumented Cloud Run service, keeps the replaced binary as `agy.<n>.old`, and writes its result to `antigravity-cli/updater/update_status.json`. `agy update` takes no flags, so there is no check-only mode. The public changelog's first `## x.y.z` heading named the installed version. Phase 0: the background updater runs only from the interactive CLI, never inside `agy acp`. |
 
 ## Design decisions
 
 1. **One Rubien-owned Antigravity home.** Every Rubien-launched `agy acp` gets `--gemini-dir <Rubien Application Support>/ProviderData/antigravity`. Rubien creates the directory and Antigravity populates it; Rubien conversations stay there, out of the user's `/resume` list. Sign-in is shared through the keyring.
-2. **Use Antigravity's default agent.** Attach the Rubien MCP server through ACP `mcpServers` on `session/new` (full or `--read-only` catalog, `RUBIEN_LIBRARY_ROOT`, the app-presentation environment entry), exactly as the live probe did. No generated agent files: the custom-agent route was only needed to remove `search_web`, and it adds undocumented frontmatter MCP, a second MCP call shape, and configuration errors that arrive as assistant text. Keep it in reserve for one case: if Phase 0 shows `schedule`, `swarm`, `send_message`, `run_workflow`, or the subagent tools create work that outlives the turn without asking, a single `rubien` agent with a `tools:` allowlist (including `search_web`) trims them.
+2. **Use Antigravity's default agent, with an allowlist that Rubien enforces.** Attach the Rubien MCP server through ACP `mcpServers` on `session/new`, exactly as the live probe did: full or `--read-only` catalog, `RUBIEN_LIBRARY_ROOT`, and the app-presentation environment entry. Servers attached this way load eagerly, so the model sees every Rubien tool's full schema.
+   - **The problem.** Phase 0 found that `schedule`, the subagent tools and `swarm` run without asking, and that a daemon cron keeps acting after the turn ends.
+   - **The allowlist.** The adapter allows only these tool names: Rubien's own tools, plus `read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `manage_task` and `update_steps`.
+   - **Enforcement.** On the first `tool_call` with any other name, the adapter sends `session/cancel` and the turn ends as interrupted, with a notice naming the tool.
+   - **Verified in Phase 0.** A cancel sent on first sight of `schedule` or `invoke_subagent` stopped both before they took effect. Antigravity cancels with `kill_background_tasks=true`, and the turn ended `cancelled`.
+   - **Fail-closed.** A tool added by a future release is cancelled until it has been reviewed. `ask_question` stays off the list until Phase 2 checks what it does over ACP.
+   - **The seed** tells the model not to schedule, delegate or use subagents, so that cancellations stay rare.
+   - **The reserve option** is a generated `rubien` custom agent whose `tools:` allowlist removes these tools at the source. Phase 0 verified it too. Use it only if cancelled turns turn out to be common in practice. Its cost is real: Rubien tools then arrive lazily through `call_mcp_tool` (`kind: execute`) instead of with eager schemas, and Rubien must generate one agent file per library and posture.
 3. **Seed via `_meta.antigravity.systemPrompt.append`** on `session/new`. It persists in the conversation; editing the Settings prompt affects new conversations only. If a release drops the key, fall back to a first-turn context block and show a notice in debug builds.
-4. **Normalize tool identities in the adapter.** `AssistantToolApprovalPolicy.bareRubienToolName` and `ChatPaperPresentation.isPresentationTool` only recognize `mcp__rubien__X`, `rubien/X`, and bare `rubien_X`. The adapter maps both Antigravity shapes, `mcp_rubien_rubien_X` and `call_mcp_tool {ServerName: "rubien", ToolName: X}`, to `rubien/X` before emitting events. Existing controller policy then works unchanged: silent reads and the presentation tool are auto-allowed without a card, writes raise cards, and unknown Rubien tools are denied. Antigravity's own read built-ins (per its docs, only out-of-workspace `read_file` is expected to ask; not observed in the probe) get an entry beside Claude's `silentReadBuiltins` only if Phase 0 shows they prompt. Optimization if the auto-answer round trip is visible: `permissions.allow` rules (`mcp(rubien/<tool>)`) in the Rubien home's `settings.json`.
-5. **One posture per Rubien home.** `--gemini-dir` is a process flag, and with web always on and user tools unsupported (decision 6) nothing changes it mid-conversation, so v1 has no posture restarts. Reattaching a session in a new process uses `session/resume` (falling back to `session/load`) and re-applies model and thinking level.
+4. **Normalize tool identities in the adapter.** `AssistantToolApprovalPolicy.bareRubienToolName` and `ChatPaperPresentation.isPresentationTool` only recognize `mcp__rubien__X`, `rubien/X`, and bare `rubien_X`. The adapter maps both Antigravity shapes, `mcp_rubien_rubien_X` and `call_mcp_tool {ServerName: "rubien", ToolName: X}`, to `rubien/X` before emitting events. Existing controller policy then works unchanged: silent reads and the presentation tool are auto-allowed without a card, writes raise cards, and unknown Rubien tools are denied. Phase 0 settled the details:
+   - Every Rubien tool asks for permission, reads included. The controller's auto-answer keeps silent reads silent.
+   - `permissions.allow` rules in `<gemini-dir>/antigravity-cli/settings.json` are loaded but ignored by ACP prompts (Phase 0), so there is no shortcut through Antigravity's own config.
+   - Of Antigravity's built-ins, `read_file` inside the workspace runs without asking. Outside the workspace it asks, and it gets a normal approval card (no `silentReadBuiltins` entry). `write_file`, `edit_file` and `run_command` ask even inside the workspace.
+   - The normalizer keys on the event's `name` field, which calls, updates and permission requests all carry, and never on `title`. It drops the `toolSummary` key that Antigravity adds to `rawInput`.
+   - Servers attached through ACP load eagerly, so the default agent only ever produces `mcp_rubien_rubien_X`. The `call_mcp_tool` branch stays as a defensive fallback.
+5. **One posture per Rubien home.** `--gemini-dir` is a process flag, and with web always on and user tools unsupported (decision 6) nothing changes it mid-conversation, so v1 has no posture restarts. Reattaching a session in a new process (Phase 0):
+   - Use `session/resume` first. It takes about 1 s, replays no history, and keeps the seed and earlier context.
+   - If resume errors (`-32603`), fall back to `session/load` and drop its replayed updates until the load response arrives.
+   - If load returns `-32002` (session not found), start a fresh conversation.
+   - Both methods reset model and thinking level to the user's Antigravity defaults, so re-apply them every time. Read the applied values from the `set_config_option` reply, because the `config_option_update` notification can arrive later.
+   - **A session has exactly one live process.** Two processes attached to the same session both succeed, and the last writer silently drops the other's turn. Reap any old process before reattaching.
 6. **User tools opt-in is unsupported for Antigravity in v1.** Honoring it means the user's `~/.gemini` home, which splits conversation storage: a conversation could not move between postures. The descriptor reports the capability as unavailable and the UI hides the toggle for this provider.
-7. **Updates work like the Claude and Codex native installs.** As the [installation design](../specs/2026-10-02-provider-installation-and-updates-design.md) requires, `agy`'s own background updater stays on and Rubien runs no automatic-install loop of its own. Rubien adds the same two pieces it has for the other providers:
-   - **Release check and notice.** A new `ProviderReleaseSource` reads the first `## x.y.z` heading of the public changelog at `https://raw.githubusercontent.com/google-antigravity/antigravity-cli/refs/heads/main/CHANGELOG.md`. On 2026-12-03 its top entry was 1.5.23, matching the installed build. Rubien does not call the updater's undocumented Cloud Run service. The changelog can list a version before the rollout reaches `agy update`, so an update that finds nothing newer is a no-op, which the design already requires.
-   - **Update now.** A native maintenance plan runs `agy update` for a verified `~/.local/bin/agy`. Any other install location gets instructions only.
+7. **Updates: release notice and Update now, like the Claude and Codex native installs.** Phase 0 found that `agy acp` never runs the background updater; only the interactive CLI does. A user who runs `agy` only through Rubien therefore never updates unless Rubien offers it.
+   - **Rubien's own processes** set `AGY_CLI_DISABLE_AUTO_UPDATE=true`. That is a no-op today and insurance if a release adds an updater to `acp`. Two concurrent updaters left a valid binary in testing, but one of them always failed.
+   - **Release check and notice.** A new `ProviderReleaseSource` reads `tag_name` from `https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest`. On 2026-12-03 it was 1.5.23, matching what `agy update` installed. The public changelog's first `## X.Y.Z` heading is an equivalent fallback: it has 107 headings, strictly descending. Rubien does not call the updater's undocumented Cloud Run service.
+   - **Update now.** A native maintenance plan for a verified `~/.local/bin/agy` runs exactly `agy update`. That command rejects `--gemini-dir` and always uses the updater lock in `~/.gemini`, which coordinates with the user's own `agy`. It needs no TTY, and outcomes are read like this:
+     - exit 0 with "already on the latest version": a no-op;
+     - any other exit 0: success; confirm with `agy --version` before and after;
+     - exit 1: failure, possibly because a concurrent update won, so recheck the version before reporting it.
+   - **Side effects of Update now.** Serialize it in the app. It deletes older `agy.*.old` files. That is harmless: a running `agy acp` kept working after its binary was replaced and its `.old` file deleted.
+   - **Other install locations** get instructions only.
 
-   One wrinkle is specific to Antigravity. The updater's lock and 15-minute debounce live under the gemini dir, so Rubien's home and the user's `~/.gemini` run two uncoordinated updaters against one `~/.local/bin/agy`. Phase 0 item 7 checks whether concurrent updates are safe. If they aren't, set `AGY_CLI_DISABLE_AUTO_UPDATE=true` for Rubien's processes only. The notice and Update now still cover anyone who uses `agy` only through Rubien.
-
-8. **Process model gated on Phase 0 measurement.** Start with one `agy acp` per chat controller, spawned on first turn and reaped on idle or close, like ACP editors do. Move to one shared process (ACP multiplexes sessions) only if measured memory or startup cost demands it.
+8. **One `agy acp` per chat controller** (measured in Phase 0). Spawn it on the first turn and reap it on idle or close, as ACP editors do.
+   - **Cost per process:** about 180 MB RSS after `session/new` (footprint about 114 MB) plus an 11 MB `rubien-cli mcp` child. The first `session/new` takes about 1 s; that is `agy`'s own cost, not the MCP server's.
+   - **A shared process** would add each extra session for a few milliseconds and about 20 MB. Revisit only if memory becomes a problem.
+   - **No prewarming.** It would need `session/new`, which persists an empty conversation.
+   - **MCP children** are pooled per process and per server config. `session/close` does not reap them, which matters only for a shared process.
 9. **No OS sandbox picker.** `agy --sandbox` is a terminal sandbox with different semantics from Codex's read-only/workspace-write modes; the descriptor reports no sandbox support in v1.
 10. **Capabilities live in the descriptor, not in `== .codex` checks.** Add descriptor flags for discovered models, web toggle, user-tools opt-in, sandbox, and whether a model change forces a new conversation. Antigravity discovers models (like Codex) but switches them live through `session/set_config_option` (like Claude). The controller's Codex-only model-discovery branches become descriptor-driven, and `availableModels() -> CodexCatalog?` gets a provider-neutral catalog type (a rename plus typealias keeps Codex call sites stable).
 11. **A small JSON-RPC connection of its own.** Codex's request correlation lives inside the private `CodexRuntimeBroker` and is entangled with thread leases, so it is not reused. A portable ACP codec (framing, classification, typed subset, tool-name normalization) sits beside `CodexAppServerProtocol.swift`; a Mac-gated connection on top of `SpawnedAgentProcess` handles request ids, timeouts, and inbound requests.
@@ -75,10 +100,13 @@ Verified live with a scratch Rubien library (one reference) and a throwaway work
 | `configOptions.model.currentValue` after apply | `.modelResolved` |
 | `agent_message_chunk` text | `.assistantDelta`; accumulate and emit `.assistantMessageCompleted` when a tool call starts after text and at turn end |
 | `agent_thought_chunk` | ignored in v1 |
-| `tool_call` / `tool_call_update` | `.toolUseStarted(name, detail: title)` / `.toolUseCompleted(name)`. Rubien tools arrive as `mcp_rubien_rubien_<tool>` (strip `mcp_rubien_`); also accept the lazy-call shape `call_mcp_tool {ServerName, ToolName, Arguments}`, which the default agent can use too |
-| completed `rubien_*` presentation tool | `.paperPresentation` from `rawOutput`, using the same recognizer as the other providers |
+| `tool_call` / `tool_call_update` | `.toolUseStarted(name, detail: title)` / `.toolUseCompleted(name)`. Rubien tools arrive as `mcp_rubien_rubien_<tool>`: strip `mcp_rubien_`, normalize from `name` rather than `title`, and drop `rawInput.toolSummary`. The lazy shape `call_mcp_tool {ServerName, ToolName, Arguments}` is a defensive fallback only. File tools' titles are relative paths, so take details from `rawInput.Path` or `locations` |
+| completed `rubien_present_document_cards` | `.paperPresentation`: pass the completed update's `rawOutput` string to `ChatPaperPresentation.decodeToolResult(_:)`. Don't pass `content`: its items have type `content`, not `text` |
+| `session/load` replay (History) | user and agent chunks, and each tool call as a single **completed `tool_call`** with `rawOutput` (no `tool_call_update`). The History parser must accept that shape |
 | `session/request_permission` | `.approvalRequested(id: JSON-RPC id, toolName, summary: title)`; `respondToApproval` answers with `allow` or `deny`; "allow for conversation" stays in-app and auto-answers repeats |
 | failed tool after Rubien's deny | `.toolDenied(name, reason)` from the update's text, so the transcript explains the empty turn |
+| `tool_call` whose name is not on the allowlist (decision 2) | `session/cancel` at once, then `.notice` naming the tool. The turn ends interrupted |
+| `session/update` with no prompt in flight | ignored and logged. Reaping the process on idle or close ends any background task that slipped through |
 | prompt result `stopReason` | `end_turn` → succeeded; `cancelled` → interrupted; `max_tokens`, `max_turn_requests`, `refusal` → failed plus a notice |
 | prompt result `usage` | `AgentUsage` (`cachedWriteTokens` → cache creation; no cost) |
 | JSON-RPC error `-32000` | signed-out notice and availability flips to unauthenticated |
@@ -86,21 +114,40 @@ Verified live with a scratch Rubien library (one reference) and a throwaway work
 | `session/cancel` | `cancel()`; `shutdown()` closes stdin, then bounded terminate |
 | identity for durable capture | `providerItemID` = ACP `toolCallId` for tool events; a synthesized per-segment id for assistant text, advanced when a tool call interrupts the text (the recorder starts a new entry when the id changes) |
 
-## Phase 0 — Close the remaining contract gaps (no app code)
+## Phase 0 — Live checks (results, 2026-12-03)
 
-Run with a scratch library, workspace, and gemini dir, on a cheap model:
+Results from 2026-12-03 on agy 1.5.23. Three probe agents used scratch homes, libraries and workspaces and spent 22 cheap model turns in total. The user's `~/.gemini` and `~/.local/bin/agy` were verified unchanged afterwards. Scripts and wire logs were left in the session scratchpad.
 
-1. Autonomy tools under the default agent: do `schedule`, `swarm`, `send_message`, `run_workflow`, and the subagent tools ask for permission, and can their work outlive the turn or the process? The answer decides whether decision 2's reserve agent is needed.
-2. `session/resume` in a fresh process: history kept, seed kept, config reset or not; compare with `load`.
-3. Lazy MCP calls: whether the default agent ever routes Rubien tools through `call_mcp_tool`, and that both shapes reach the same approval and presentation paths.
-4. Cost of a process: RSS and time to first `session/new` for one `agy acp`, and for three sessions in one process versus three processes. Feeds decision 8.
-5. Which Antigravity tools raise permission requests in the default agent and default mode (expected: Rubien MCP tools, `run_command`, `write_file`/`edit_file`, out-of-workspace `read_file`). Optional: whether `permissions.allow` with `mcp(rubien/<tool>)` in the Rubien home suppresses read-tool prompts.
-6. Presentation tool: a paper-card call's `rawOutput` matches what the existing recognizer expects.
-7. Updater behavior under `--gemini-dir`: whether `agy acp` runs the background updater from Rubien's home, where its lock lives, whether two homes can replace `~/.local/bin/agy` concurrently without damage, and that `AGY_CLI_DISABLE_AUTO_UPDATE=true` stops it. Also check that `agy update` exits cleanly with no TTY, and that its output and exit code distinguish "updated" from "already current". Feeds decision 7.
-8. Sign-in from a GUI-spawned process: ACP `authenticate` with `oauth-personal` opens the browser and completes. Needs a signed-out account or machine; otherwise document Terminal sign-in as the fallback.
-9. Behavior when the binary is replaced while an `agy acp` process is alive (the updater renames the old binary to `agy.<n>.old`).
+1. **Autonomy tools.** `schedule`, `define_subagent`, `invoke_subagent`, `manage_subagents`, `send_message` and `swarm` run without asking; only `run_workflow` asks.
+   - A daemon cron (`schedule` with `IsDaemon`) ended the turn at once and fired about 8 s later. It sent unsolicited `agent_message_chunk` and `usage_update` notifications and no closing `stopReason`. It did not survive the process.
+   - A one-shot timer or a subagent keeps `session/prompt` open until it finishes. A subagent's own activity never appears on the wire.
+   - Nothing left the machine: `send_message` only addresses conversations.
+   - Follow-ups verified both remedies:
+     - **Cancel on first sight.** The `tool_call` arrives with its full `rawInput` before the tool executes. Cancelling it 0.1 ms later failed the call. No cron fired within 75 s, and no subagent was created. `define_subagent` completes before a cancel can land, but a definition does nothing on its own.
+     - **A custom agent with `tools: [read_file, write_file, edit_file, run_command, search_web]`** removed the tools without "not found in registry" errors. With it, Rubien calls arrived as `call_mcp_tool`, asked for permission, and returned `rawOutput`, and the seed was still obeyed.
+   - Decision 2 picks cancel-on-sight.
+2. **Reattach.** See decision 5:
+   - `session/resume` works in a fresh process, with no replay; seed and context are kept.
+   - Resume and load both reset model and thinking level.
+   - Errors: resume returns `-32603`, and load of an unknown id returns `-32002`.
+   - Two processes on one session lose a turn.
+3. **Call shape.** ACP-attached servers load eagerly, so the default agent never declares `call_mcp_tool`. Only config-file and agent-frontmatter servers load lazily. Calls, updates and permission requests all carry `name`.
+4. **Process cost.** See decision 8. Closing stdin exits in about 10 ms and reaps children, with no orphans.
+5. **Permissions.** See decision 4. Options are always `allow_once` and `reject_once`. `permissions.allow` rules (`mcp(rubien/…)`, `command(echo)`) in `<gemini-dir>/antigravity-cli/settings.json` had no effect, although `agy acp` does load that file.
+6. **Presentation.** `RUBIEN_APP_PRESENTATION=1` enables `rubien_present_document_cards`. Its completed update's `rawOutput` string feeds `decodeToolResult` unchanged; see the mapping table. Antigravity's added `toolSummary` is stripped before the MCP call.
+7. **Updater.** See decision 7.
+   - `agy acp` reaches no updater code, live or in the call graph.
+   - `agy update` rejects `--gemini-dir`, needs no TTY, exits 0 for "updated" and for "already current" (the printed text differs), and exits 1 on failure.
+   - `AGY_CLI_DISABLE_AUTO_UPDATE` does not block an explicit `agy update`.
+   - Two concurrent updaters on one binary: one always fails, and the binary stayed valid (checked with `codesign -v`).
+8. **Sign-in.** Only static checks, plus a live signed-out error check:
+   - A signed-out `session/new` returns `-32000 "Authentication required"`.
+   - The keychain lookup follows `HOME`, so a fake `HOME` is signed out. This allows a live sign-in test without touching the user's sign-in.
+   - The strings show that ACP `authenticate` with `oauth-personal` opens the browser itself, uses a PKCE loopback callback, needs no TTY, and blocks until the callback. Not called live.
+   - `ANTIGRAVITY_REMOTE_OOB_AUTH` (pasted code) is unsuitable for Rubien.
+9. **Binary replaced while running.** A live `agy acp` kept working: new sessions, a turn and `run_command` all succeeded after its binary was replaced and its `.old` file deleted. It spawns no `agy` children.
 
-Record results in this plan before Phase 2 starts. Phase 1 does not depend on Phase 0 and can start first.
+Phase 1 does not depend on Phase 0.
 
 Delivery: each phase lands as one or more green commits. Before committing non-trivial work, ask whether to run the independent review and `/simplify` sweep (repository rule).
 
@@ -162,7 +209,7 @@ Implement:
 
 1. A pure-Foundation ACP layer: line-delimited JSON-RPC framing, request/response correlation, inbound agent→client requests, notifications, and typed decoding of the subset Rubien uses. Unknown fields and update kinds are ignored, not fatal.
 2. The Rubien Antigravity home: create the directory before launch; Antigravity populates it. Write a `settings.json` only if decision 4's optimization is adopted.
-3. `AntigravityProvider`: process lifecycle (decision 8), `initialize`, `session/new` with seed and the Rubien MCP server, `session/set_config_option` for model and thinking level on every new or reattached session, prompt blocks for text, images, and markdown/txt attachments, the event mapping above, approvals, cancel, shutdown, and the minimal environment (plus `AGY_CLI_DISABLE_AUTO_UPDATE` only if decision 7 calls for it). Create the ACP session on the first sent turn, not when the sidebar opens.
+3. `AntigravityProvider`: process lifecycle (decision 8), `initialize`, `session/new` with seed and the Rubien MCP server, `session/set_config_option` for model and thinking level on every new or reattached session, prompt blocks for text, images, and markdown/txt attachments, the event mapping above, approvals, cancel, shutdown, and the minimal environment, plus `AGY_CLI_DISABLE_AUTO_UPDATE=true` (decision 7). Create the ACP session on the first sent turn, not when the sidebar opens.
 4. Availability: resolve the binary, `agy --version`, treat installed as authenticated until a turn reports `-32000` (as Claude does).
 5. Model catalog from `configOptions` (models and thinking levels), cached per binary version.
 
@@ -177,7 +224,7 @@ Files:
 - `Sources/Rubien/Assistant/ProviderManagement/ProviderInstallation.swift`: Antigravity setup facts (binary `agy`; installer `https://antigravity.google/cli/install.sh`, run with `/bin/bash`; candidates `~/.local/bin`, then Homebrew prefixes; native root; path hint)
 - `ProviderSetupStore.swift`: installer redirect hosts for `antigravity.google`
 - `ProviderSetupModel.swift`: install verification, sign-in route, availability probe through `AntigravityProvider`, quit-time sign-in cleanup
-- `ProviderRelease.swift`: the changelog release source and its version parser (decision 7)
+- `ProviderRelease.swift`: the GitHub releases source (`tag_name`) and its version parser (decision 7)
 - `ProviderMaintenancePlan.swift`, `ProviderUpdateScheduler.swift`, `ProviderUpdateModel.swift`, `ProviderUpdateActionModel.swift`: a native `agy update` plan with the same ownership checks as Claude's, and Antigravity included in the scheduled checks
 - `Sources/Rubien/Assistant/SpawnedAgentProcess.swift`: `AgentAuthProbe` stays Claude/Codex; Antigravity availability is version-only (decision in Phase 2, item 4)
 - `Sources/Rubien/Views/ProviderSetupCard.swift`, `RubienSettingsView.swift`, `ChatSidebarView.swift` (setup copy at `:810-830`, picker, model/effort menus)
@@ -187,7 +234,7 @@ Implement:
 
 1. Discovery, path hint, and executable override (its own preference key).
 2. Official installer card (`curl -fsSL https://antigravity.google/cli/install.sh | bash`), shown and executed the same way as the other native installers, verified with `agy --version`.
-3. Sign-in: ACP `authenticate` with `oauth-personal` if Phase 0 item 8 passes; otherwise a Terminal instruction (run `agy` and choose Google sign-in) plus Recheck.
+3. Sign-in: ACP `authenticate` with `oauth-personal`, which opens the browser itself (Phase 0 item 8, from static checks). Verify it live with a fake `HOME`, which is signed out; the user completes the browser step. Keep a Terminal fallback (run `agy` and choose Google sign-in) plus Recheck.
 4. Updates per decision 7: installed version, "Updates managed by Antigravity", release notice, and Update now, matching the Claude and Codex cards.
 5. Provider picker, Settings defaults, and model/effort menus fed by the descriptor and catalog; hide the web, user-tools, and sandbox controls for Antigravity.
 6. Remove the hidden preference gate once the smoke matrix passes.
@@ -202,7 +249,7 @@ Implement:
 2. Scheduled jobs:
    - Rubien server with `--read-only`; every permission request denied, so writes and commands cannot run; `AgentExecutionMode.scheduled` honored; web search stays on, consistent with the Contract.
    - Fail closed like Codex: before the run, confirm the Rubien home has no MCP configuration of its own (`config/mcp_config.json` absent or empty) and no user plugins. Otherwise throw `isolationUnavailable`, with its message made provider-neutral.
-   - If Phase 0 item 1 found unapproved background tools, scheduled runs use the reserve agent.
+   - The decision 2 allowlist applies unchanged. A scheduled run that reaches a forbidden tool ends as failed, recording the tool's name.
    - Add Antigravity to `isSchedulable`, and hide the job editor's web control for it.
 3. CLI and MCP parity for scheduling:
    - `MCPAppSchedulingToolCatalog.swift:44-48` provider enum.
@@ -222,6 +269,7 @@ Checkpoint: focused tests; one live scheduled run against a scratch library.
 - Stop during streaming; window close during a turn; app quit with live `agy acp` processes (no orphans).
 - Resume after relaunch; History lists Antigravity conversations with titles.
 - Signed out: clear notice and Sign in path; not installed: setup card.
+- Asking for a reminder, a schedule, or parallel subagents: the turn is cancelled with a notice, and nothing runs afterwards.
 - Claude and Codex unchanged (existing focused suites green).
 - Linux build of the portable subset still compiles.
 
@@ -230,4 +278,5 @@ Checkpoint: focused tests; one live scheduled run against a scratch library.
 - **Undocumented surface.** The seed `_meta` key and `--gemini-dir` are not in the published docs and could change in any of the near-daily releases. Mitigation: a launch-time capability check (`initialize` advertises `systemPrompt.append`), Phase 0 re-verification on each Rubien release, and graceful fallbacks.
 - **Silent configuration failures** arrive as assistant text (seen with agent files); the mapper should still detect the `failed to construct executor` prefix defensively.
 - **Quota.** Turns spend the user's Antigravity quota or AI credits; Rubien should not add background model calls (no auth probe turns, no catalog turns).
+- **Autonomy tools.** Enforcement is reactive: it depends on the `tool_call` notification arriving before execution, which Phase 0 observed. If a release changes that, switch to the reserve custom agent (decision 2).
 - **Persisted empty conversations.** `session/new` writes a conversation even without a prompt; create sessions only when a turn is sent.
