@@ -555,6 +555,48 @@ enum ReferenceAttribution {
     }
 }
 
+// MARK: - Discovered model catalog (provider-neutral)
+
+/// One reasoning-effort level a discovered model supports (Codex
+/// `supportedReasoningEfforts`; Antigravity's `thought_level` options).
+struct AgentEffortInfo: Sendable, Equatable {
+    let value: String
+    let label: String
+    let description: String?
+
+    /// Display label for an effort slug, matching the static list's style
+    /// ("xhigh" → "xHigh"); unknown future tiers just capitalize.
+    static func label(for value: String) -> String {
+        value == "xhigh" ? "xHigh" : value.capitalized
+    }
+}
+
+/// One model a discovering runtime reports (Codex `model/list`, Antigravity
+/// `configOptions.model`). `isDefault` is cosmetic only — for Codex it is
+/// rollout-state volatile and does NOT reflect the user's `~/.codex` config.
+struct AgentModelInfo: Sendable, Equatable, Identifiable {
+    let id: String
+    let displayName: String
+    let description: String?
+    let efforts: [AgentEffortInfo]
+    let defaultEffort: String?
+    let isDefault: Bool
+    let hidden: Bool
+}
+
+/// A model-discovery outcome. Three provider-level states: `nil` (backend has no
+/// discovery — Claude), `fetchedOK == false` (discovery attempted, failed or not
+/// yet possible → degraded picker), `fetchedOK == true` (live list).
+struct AgentModelCatalog: Sendable, Equatable {
+    var models: [AgentModelInfo]
+    var fetchedOK: Bool
+
+    static let unavailable = AgentModelCatalog(models: [], fetchedOK: false)
+
+    /// The picker-facing list (`hidden` entries dropped).
+    var visibleModels: [AgentModelInfo] { models.filter { !$0.hidden } }
+}
+
 /// The engine a chat sidebar drives. Each sidebar owns a provider wrapper: Claude
 /// launches one subprocess per turn, while Codex wrappers multiplex independent
 /// conversations over an app-lifetime app-server. `AssistantTurnGate` serializes
@@ -634,7 +676,7 @@ protocol AgentProvider: Sendable {
     /// Three states (spec §4.3): `nil` — this backend has no discovery surface
     /// (Claude → static list); `.fetchedOK == false` — discovery attempted and
     /// failed (→ degraded picker); otherwise the live list. Never blocks a turn.
-    func availableModels() async -> CodexCatalog?
+    func availableModels() async -> AgentModelCatalog?
 }
 
 extension AgentProvider {
@@ -660,7 +702,7 @@ extension AgentProvider {
     ) async -> AgentSessionQueryResult {
         .completed([])
     }
-    func availableModels() async -> CodexCatalog? { nil }
+    func availableModels() async -> AgentModelCatalog? { nil }
 
     func sendEnvelopes(
         turn: AgentTurnRequest,

@@ -418,44 +418,11 @@ struct PendingCodexApproval {
 
 // MARK: - Model catalog wire types (model/list — model auto-discovery)
 
-/// One reasoning-effort level a model supports, from `supportedReasoningEfforts`.
-struct CodexEffortInfo: Sendable, Equatable {
-    let value: String
-    let label: String
-    let description: String?
-
-    /// Display label for an effort slug, matching the static list's style
-    /// ("xhigh" → "xHigh"); unknown future tiers just capitalize.
-    static func label(for value: String) -> String {
-        value == "xhigh" ? "xHigh" : value.capitalized
-    }
-}
-
-/// One model the installed codex reports via `model/list` (spec §2.1). `isDefault`
-/// is cosmetic only — it is rollout-state volatile and does NOT reflect the user's
-/// `~/.codex` config (verified: config said terra, isDefault said gpt-5.5).
-struct CodexModelInfo: Sendable, Equatable, Identifiable {
-    let id: String
-    let displayName: String
-    let description: String?
-    let efforts: [CodexEffortInfo]
-    let defaultEffort: String?
-    let isDefault: Bool
-    let hidden: Bool
-}
-
-/// A `model/list` fetch outcome. Three provider-level states: `nil` (backend has no
-/// discovery — Claude), `fetchedOK == false` (discovery attempted, failed → degraded
-/// picker), `fetchedOK == true` (live list).
-struct CodexCatalog: Sendable, Equatable {
-    var models: [CodexModelInfo]
-    var fetchedOK: Bool
-
-    static let unavailable = CodexCatalog(models: [], fetchedOK: false)
-
-    /// The picker-facing list (`hidden` entries dropped).
-    var visibleModels: [CodexModelInfo] { models.filter { !$0.hidden } }
-}
+// The catalog types are provider-neutral (`AgentProvider.swift`); Codex keeps its
+// historical names so `model/list` decoding, Settings, and tests stay unchanged.
+typealias CodexEffortInfo = AgentEffortInfo
+typealias CodexModelInfo = AgentModelInfo
+typealias CodexCatalog = AgentModelCatalog
 
 enum CodexAppServerProtocol {
 

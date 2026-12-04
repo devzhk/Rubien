@@ -1563,8 +1563,11 @@ struct ChatSurfaceView: View {
                 models: session.codexModels,
                 pinned: session.modelOverride)
         case .antigravity:
-            // No discovered catalog yet: only the conversation's own pick.
-            return session.modelOverride.map { [(label: $0, value: Optional($0))] } ?? []
+            // Learned from this agy version's sessions (empty before the first one).
+            return AssistantModelOptions.discoveredModelRows(
+                models: session.codexModels,
+                pinned: session.modelOverride,
+                runtimeName: "Antigravity")
         }
     }
     private var effortChoices: [(label: String, value: String?)] {
@@ -1585,8 +1588,14 @@ struct ChatSurfaceView: View {
 
     private func modelPicker(_ density: ControlRowDensity) -> some View {
         Menu {
-            if session.providerKind == .codex, session.codexModels.isEmpty {
-                Text(session.isLoadingCodexModels ? "Loading models…" : "Model list unavailable")
+            if session.providerKind.descriptor.discoversModels, session.codexModels.isEmpty {
+                if session.isLoadingCodexModels {
+                    Text("Loading models…")
+                } else if session.providerKind.descriptor.learnsModelsFromConversations {
+                    Text("Models appear after your first message")
+                } else {
+                    Text("Model list unavailable")
+                }
             }
             Picker("Model", selection: Binding(
                 get: { session.modelOverride },
@@ -1629,11 +1638,15 @@ struct ChatSurfaceView: View {
     }
 
     private var modelLabel: String {
-        if session.providerKind == .codex {
+        if session.providerKind.descriptor.discoversModels {
             // The current model's display name (from the catalog), else its raw
-            // slug, else a neutral placeholder for the transient pre-seed window
-            // before discovery lands and seeds a concrete model.
-            guard let current = session.modelOverride else { return "Codex" }
+            // slug, else (Antigravity) the model the live session reported, else a
+            // neutral placeholder for the window before discovery seeds a model.
+            let descriptor = session.providerKind.descriptor
+            let reported = descriptor.learnsModelsFromConversations ? session.resolvedModel : nil
+            guard let current = session.modelOverride ?? reported else {
+                return descriptor.displayName
+            }
             return session.codexModels.first { $0.id == current }?.displayName ?? current
         }
         return AssistantModelOptions.modelLabel(for: session.modelOverride, kind: session.providerKind)

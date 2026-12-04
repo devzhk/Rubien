@@ -24,10 +24,18 @@ enum AssistantProviderFactory {
                 shareAppServer: shareCodexAppServer
             )
         case .antigravity:
-            // No runtime yet. A stand-in that reports itself unavailable keeps
-            // every path (switch, History adoption, scheduled runs) on the normal
-            // "provider unavailable" route, never on another backend.
-            UnavailableAgentProvider(kind: kind, reason: antigravityUnavailableReason)
+            if kind.isEnabled {
+                AntigravityProvider(
+                    executableOverride: kind.binaryPathOverride,
+                    contentChannel: contentChannel
+                )
+            } else {
+                // Hidden behind its preference gate until setup and update support
+                // land (Phase 3). A stand-in that reports itself unavailable keeps
+                // every path (switch, History adoption, scheduled runs) on the
+                // normal "provider unavailable" route, never on another backend.
+                UnavailableAgentProvider(kind: kind, reason: antigravityUnavailableReason)
+            }
         }
     }
 }

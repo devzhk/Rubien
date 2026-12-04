@@ -39,6 +39,12 @@ struct AgentBackendDescriptor {
     /// starts a fresh conversation (Codex: the model is thread-scoped), instead of
     /// applying to the next turn of the same one (Claude, Antigravity).
     let modelChangeStartsNewConversation: Bool
+    /// Whether the discovered catalog can only be learned from a real
+    /// conversation (Antigravity: models arrive in `session/new`'s
+    /// `configOptions`, and opening a session just to list them would persist an
+    /// empty conversation). The controller re-reads such a catalog once a turn
+    /// reports its resolved model.
+    let learnsModelsFromConversations: Bool
 }
 
 extension AgentProviderKind {
@@ -64,7 +70,8 @@ extension AgentProviderKind {
                 discoversModels: false,
                 supportsWebToggle: true,
                 supportsUserTools: true,
-                modelChangeStartsNewConversation: false)
+                modelChangeStartsNewConversation: false,
+                learnsModelsFromConversations: false)
         case .codex:
             return AgentBackendDescriptor(
                 displayName: "Codex",
@@ -76,7 +83,8 @@ extension AgentProviderKind {
                 discoversModels: true,
                 supportsWebToggle: true,
                 supportsUserTools: true,
-                modelChangeStartsNewConversation: true)
+                modelChangeStartsNewConversation: true,
+                learnsModelsFromConversations: false)
         case .antigravity:
             // Models come from ACP `configOptions` (discovered, like Codex) but
             // switch live through `session/set_config_option` (like Claude).
@@ -94,7 +102,8 @@ extension AgentProviderKind {
                 discoversModels: true,
                 supportsWebToggle: false,
                 supportsUserTools: false,
-                modelChangeStartsNewConversation: false)
+                modelChangeStartsNewConversation: false,
+                learnsModelsFromConversations: true)
         }
     }
 
@@ -167,11 +176,19 @@ enum AssistantModelOptions {
     static func codexModelRows(
         models: [CodexModelInfo], pinned: String?
     ) -> [(label: String, value: String?)] {
+        discoveredModelRows(models: models, pinned: pinned, runtimeName: "this codex")
+    }
+
+    /// The same rows for any discovering backend; `runtimeName` names the
+    /// runtime in the "not offered" suffix ("this codex", "Antigravity").
+    static func discoveredModelRows(
+        models: [AgentModelInfo], pinned: String?, runtimeName: String
+    ) -> [(label: String, value: String?)] {
         var rows: [(label: String, value: String?)] = models.map {
             (label: $0.displayName, value: Optional($0.id))
         }
         if let pinned, !models.contains(where: { $0.id == pinned }) {
-            let label = models.isEmpty ? pinned : "\(pinned) — not offered by this codex"
+            let label = models.isEmpty ? pinned : "\(pinned) — not offered by \(runtimeName)"
             rows.append((label: label, value: pinned))
         }
         return rows
