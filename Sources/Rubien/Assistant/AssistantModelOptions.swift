@@ -202,14 +202,25 @@ enum AssistantModelOptions {
     static func codexEffortRows(
         governing: CodexModelInfo?, includingCurrent current: String? = nil
     ) -> [(label: String, value: String)] {
+        discoveredEffortRows(kind: .codex, governing: governing, includingCurrent: current)
+    }
+
+    /// The same rows for any discovering backend: the governing model's own
+    /// levels, else `kind`'s descriptor list, plus an unlisted `current` (labelled
+    /// from the descriptor when it knows the value, as Antigravity's "Extra").
+    static func discoveredEffortRows(
+        kind: AgentProviderKind, governing: AgentModelInfo?, includingCurrent current: String? = nil
+    ) -> [(label: String, value: String)] {
         var rows: [(label: String, value: String)]
         if let efforts = governing?.efforts, !efforts.isEmpty {
             rows = efforts.map { (label: $0.label, value: $0.value) }
         } else {
-            rows = AgentProviderKind.codex.descriptor.efforts
+            rows = kind.descriptor.efforts
         }
         if let current, !current.isEmpty, !rows.contains(where: { $0.value == current }) {
-            rows.append((label: CodexEffortInfo.label(for: current), value: current))
+            let label = kind.descriptor.efforts.first { $0.value == current }?.label
+                ?? AgentEffortInfo.label(for: current)
+            rows.append((label: label, value: current))
         }
         return rows
     }

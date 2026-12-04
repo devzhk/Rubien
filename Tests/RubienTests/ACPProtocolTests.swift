@@ -81,7 +81,9 @@ final class ACPProtocolTests: XCTestCase {
         XCTAssertTrue(info.supportsImages)
         XCTAssertTrue(info.supportsEmbeddedContext)
         XCTAssertEqual(info.agentVersion, "1.5.23")
+        XCTAssertEqual(info.authMethodIDs, ["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"])
         XCTAssertFalse(ACPInitializeResult([:]).supportsSystemPromptAppend)
+        XCTAssertEqual(ACPInitializeResult([:]).authMethodIDs, [])
 
         let setup = ACPSessionSetup(try XCTUnwrap(response(to: 2, in: records)))
         XCTAssertEqual(setup.sessionID, "00000000-0000-4000-8000-000000000001")

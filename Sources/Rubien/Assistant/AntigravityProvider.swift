@@ -452,7 +452,9 @@ actor AntigravityEngine {
     private var slotWaiters: [CheckedContinuation<Void, Never>] = []
     private var isShutDown = false
     private var idleTask: Task<Void, Never>?
-    private var signedOutPendingReport = false
+    /// Shared with the setup model (`AntigravityAuthState`): set on `-32000`,
+    /// cleared when a session opens, a sign-in succeeds, or the user rechecks.
+    private var authState: AntigravityAuthState { .forHome(home) }
     private var resolution: (path: String, version: String, fingerprint: ProviderBinaryFingerprint?)?
 
     init(
@@ -516,6 +518,7 @@ actor AntigravityEngine {
             guard try await proceed(turn) else { return }
 
             let session = try await ensureSession(turn, runtime: runtime)
+            authState.markSignedIn()
             turn.sessionID = session.id
             await turn.identityObserver?.sessionStarted(session.id, runtimeGeneration: nil)
             emit(turn, .sessionStarted(sessionID: session.id))
@@ -570,9 +573,9 @@ actor AntigravityEngine {
         case let error as AgentProviderError:
             turn.continuation.finish(throwing: error)
         case ACPConnectionError.remote(let remote) where remote.isAuthenticationRequired:
-            signedOutPendingReport = true
+            authState.markSignedOut()
             emit(turn, .providerNotice(
-                "Antigravity isn’t signed in. Run `agy` in Terminal and sign in with Google, then recheck."))
+                "Antigravity isn’t signed in. Sign in from Settings → Assistant, or run `agy` in Terminal, choose Sign in with Google, then recheck."))
             emit(turn, .turnCompleted(outcome: .failed, usage: nil))
         case ACPConnectionError.remote(let remote):
             emit(turn, .providerNotice("Antigravity reported an error: \(remote.message)"))
@@ -1062,13 +1065,11 @@ actor AntigravityEngine {
                 "Antigravity CLI wasn’t found. Install Antigravity or set the binary path in Settings → Assistant, then recheck.")
         }
         // Authenticated until a turn reports -32000 (there is no probe that
-        // neither spends quota nor persists a conversation). Reported once, so a
-        // Recheck after signing in clears it.
-        if signedOutPendingReport {
-            signedOutPendingReport = false
+        // neither spends quota nor persists a conversation).
+        if authState.isSignedOut {
             return .installedButUnauthenticated(
                 version: resolved.version, path: resolved.path,
-                reason: "Antigravity is installed but not signed in. Run agy in Terminal, sign in with Google, then recheck.")
+                reason: AntigravityAuthState.signedOutReason)
         }
         return .installed(version: resolved.version, path: resolved.path)
     }

@@ -115,6 +115,8 @@ struct ACPInitializeResult: Sendable, Equatable {
     let supportsImages: Bool
     let supportsEmbeddedContext: Bool
     let agentVersion: String?
+    /// `authMethods[].id`, in the agent's order (`oauth-personal`, …).
+    let authMethodIDs: [String]
 
     init(_ result: [String: Any]) {
         protocolVersion = ACPProtocol.int(result["protocolVersion"])
@@ -130,6 +132,7 @@ struct ACPInitializeResult: Sendable, Equatable {
         supportsImages = prompt["image"] as? Bool == true
         supportsEmbeddedContext = prompt["embeddedContext"] as? Bool == true
         agentVersion = (result["agentInfo"] as? [String: Any])?["version"] as? String
+        authMethodIDs = (result["authMethods"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
     }
 }
 

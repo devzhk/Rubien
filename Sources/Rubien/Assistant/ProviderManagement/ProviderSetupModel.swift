@@ -8,8 +8,8 @@ import RubienCore
 final class ProviderSetupModel: ObservableObject {
     static let claude = ProviderSetupModel(provider: .claude)
     static let codex = ProviderSetupModel(provider: .codex)
-    /// Antigravity's own model: the official installer is offered and its probe is
-    /// version-only. It has no sign-in route here yet, so `canSignIn` stays false.
+    /// Antigravity's own model: the official installer, a version-only probe that
+    /// also reads the shared signed-out state, and sign-in through ACP `authenticate`.
     static let antigravity = ProviderSetupModel(provider: .antigravity)
     static func shared(_ provider: AgentProviderKind) -> ProviderSetupModel {
         switch provider {
@@ -47,6 +47,10 @@ final class ProviderSetupModel: ObservableObject {
     private let environment: @Sendable (AgentProviderKind) -> [String: String]
     private let discover: @Sendable (AgentProviderKind, String?) async -> ProviderInstallation
     private let probe: @MainActor (AgentProviderKind, String?) async -> AgentAvailability
+    /// Rubien's Antigravity home: the sign-in's `--gemini-dir` and the key of the
+    /// signed-out state it shares with the chat engine.
+    private let antigravityHome: URL
+    private let antigravitySignIn: @Sendable (AntigravitySignInRequest) async throws -> Void
     private var task: Task<Void, Never>?
     /// The written, still-open login record, so quitting can finish it synchronously.
     private var pendingSignIn: ProviderSetupRecord?
@@ -64,8 +68,14 @@ final class ProviderSetupModel: ObservableObject {
          discover: @escaping @Sendable (AgentProviderKind, String?) async -> ProviderInstallation = {
              await ProviderInstallationDetector.discover(provider: $0, override: $1)
          },
-         probe: @escaping @MainActor (AgentProviderKind, String?) async -> AgentAvailability = ProviderSetupModel.probeAvailability) {
+         probe: @escaping @MainActor (AgentProviderKind, String?) async -> AgentAvailability = ProviderSetupModel.probeAvailability,
+         antigravityHome: URL = AntigravityHome.defaultURL,
+         antigravitySignIn: @escaping @Sendable (AntigravitySignInRequest) async throws -> Void = {
+             try await AntigravitySignIn.run($0)
+         }) {
         self.provider = provider
+        self.antigravityHome = antigravityHome
+        self.antigravitySignIn = antigravitySignIn
         self.store = store
         self.home = home
         self.run = run
@@ -82,13 +92,23 @@ final class ProviderSetupModel: ObservableObject {
     }
     var canSignIn: Bool {
         activity == nil && installation?.state == .found && availability?.version != nil && availability?.isAuthenticated == false
-            && provider.loginArguments != nil
+            && provider.hasSignInRoute
     }
-    /// nil when Rubien has no sign-in route for this provider.
+    /// The Terminal sign-in command, or nil when Rubien has no sign-in route for
+    /// this provider. Antigravity's is interactive `agy` (choose Sign in with Google).
     var loginCommand: String? {
-        guard let arguments = provider.loginArguments else { return nil }
-        let path = installation?.path ?? provider.setupBinary
-        return ProviderInstallerPlan.quote(path) + " " + arguments.joined(separator: " ")
+        guard provider.hasSignInRoute else { return nil }
+        let path = ProviderInstallerPlan.quote(installation?.path ?? provider.setupBinary)
+        guard let arguments = provider.loginArguments else { return path }
+        return path + " " + arguments.joined(separator: " ")
+    }
+
+    /// The user's explicit Recheck. Antigravity learns it is signed out only from
+    /// a failed turn, so a Recheck (after signing in through Terminal) clears that
+    /// state; the next turn detects a sign-out again.
+    func recheck() async {
+        if provider == .antigravity { AntigravityAuthState.forHome(antigravityHome).markSignedIn() }
+        await refresh()
     }
 
     /// Automatic activation checks reuse a fresh snapshot; explicit Recheck and
@@ -172,7 +192,9 @@ final class ProviderSetupModel: ObservableObject {
     /// provider cleanup is `ProviderUpdateTermination`, which holds termination while
     /// updates finish. They stay separate: a sign-in can simply be ended.
     static func endSignInsForTermination() {
-        for provider in AgentProviderKind.managedInstallationProviders {
+        // Every provider, not only the managed ones: a sign-in started before
+        // Antigravity's gate was turned off must still end.
+        for provider in AgentProviderKind.allCases {
             shared(provider).endSignInForTermination()
         }
     }
@@ -288,7 +310,8 @@ final class ProviderSetupModel: ObservableObject {
     }
 
     func signIn() {
-        guard canSignIn, let path = installation?.path, let loginArguments = provider.loginArguments else { return }
+        guard canSignIn, let path = installation?.path else { return }
+        let loginArguments = provider.loginArguments ?? []
         generation = UUID()
         activity = .signingIn
         message = nil
@@ -325,8 +348,13 @@ final class ProviderSetupModel: ObservableObject {
                     case .claude:
                         result = try await execute()
                     case .antigravity:
-                        // Unreachable: `loginArguments` is nil, so `canSignIn` is false.
-                        throw ProviderSetupError.command("Rubien cannot sign in to \(provider.setupName) yet.")
+                        // ACP `authenticate`: Antigravity opens the browser itself and
+                        // answers after its loopback callback. Like the logins above it
+                        // gets no copy of the lock, and cancelling (or quitting) kills
+                        // its process group during the cancel call.
+                        try await antigravitySignIn(AntigravitySignInRequest(executablePath: path, home: antigravityHome))
+                        AntigravityAuthState.forHome(antigravityHome).markSignedIn()
+                        result = ProviderCommandResult(exitCode: 0, timedOut: false, output: "", truncated: false)
                     }
                     guard result.exitCode == 0, !result.timedOut else {
                         throw ProviderSetupError.command(result.timedOut
@@ -400,15 +428,17 @@ final class ProviderSetupModel: ObservableObject {
         case .claude:
             return await ClaudeCodeProvider(executableOverride: override).isAvailable()
         case .antigravity:
-            return await versionOnlyAvailability(provider: provider, override: override)
+            return await versionOnlyAvailability(provider: provider, override: override,
+                                                 signedOut: { AntigravityAuthState.standard.isSignedOut })
         }
     }
 
     /// Antigravity's availability is version-only (plan, Phase 2 item 4): resolve the
     /// executable and read `--version`. Installed counts as signed in until a turn
-    /// reports otherwise, and no probe spends the user's quota.
+    /// reports otherwise (`signedOut`), and no probe spends the user's quota.
     nonisolated static func versionOnlyAvailability(
         provider: AgentProviderKind, override: String?, store: ProviderSetupStore = .standard,
+        signedOut: @Sendable () -> Bool = { false },
         discover: @Sendable (AgentProviderKind, String?) async -> ProviderInstallation = {
             await ProviderInstallationDetector.discover(provider: $0, override: $1)
         },
@@ -426,6 +456,9 @@ final class ProviderSetupModel: ObservableObject {
                 reason: "\(provider.setupName) was found, but `\(provider.setupBinary) --version` did not answer. Recheck or choose another executable.")
             availability.resolvedPath = path
             return availability
+        }
+        if signedOut() {
+            return .installedButUnauthenticated(version: version, path: path, reason: AntigravityAuthState.signedOutReason)
         }
         return .installed(version: version, path: path)
     }

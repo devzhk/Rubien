@@ -660,7 +660,23 @@ extension AgentProviderKind {
     }
 
     /// The backends a picker offers, in display order.
-    static var enabledCases: [AgentProviderKind] { allCases.filter(\.isEnabled) }
+    static var enabledCases: [AgentProviderKind] {
+        enabledCases(antigravityEnabled: RubienPreferences.assistantAntigravityEnabled)
+    }
+
+    /// `enabledCases` for a gate value a view observes (`@AppStorage`), since
+    /// `RubienPreferences` statics do not redraw SwiftUI.
+    static func enabledCases(antigravityEnabled: Bool) -> [AgentProviderKind] {
+        allCases.filter { $0 != .antigravity || antigravityEnabled }
+    }
+
+    /// A picker's rows: the enabled backends, plus `current` when it is hidden
+    /// (a conversation or stored default on a gated backend), so the picker
+    /// always has a matching selection.
+    static func pickerChoices(antigravityEnabled: Bool, keeping current: AgentProviderKind) -> [AgentProviderKind] {
+        let enabled = enabledCases(antigravityEnabled: antigravityEnabled)
+        return enabled.contains(current) ? enabled : enabled + [current]
+    }
 
     /// The user's explicit executable path for this backend (empty/unset ⇒
     /// automatic discovery). One switch, so no backend borrows another's path.

@@ -198,5 +198,72 @@ final class AssistantModelOptionsTests: XCTestCase {
             AssistantModelOptions.codexEffortRows(governing: terra, includingCurrent: nil).map(\.value),
             ["low", "ultra"])
     }
+
+    // MARK: Antigravity pickers
+
+    private let neon = AgentModelInfo(
+        id: "gemini-4-neon", displayName: "Gemini 4 Neon", description: nil,
+        efforts: [AgentEffortInfo(value: "low", label: "Low", description: nil),
+                  AgentEffortInfo(value: "high", label: "High", description: nil)],
+        defaultEffort: nil, isDefault: true, hidden: false)
+
+    /// Thinking levels come from the governing discovered model, else the
+    /// descriptor's four (before the first conversation taught Rubien any), and
+    /// an unlisted current level keeps Antigravity's own label ("Extra").
+    func testAntigravityEffortRowsFollowTheCatalogElseTheDescriptor() {
+        let before = AssistantModelOptions.discoveredEffortRows(kind: .antigravity, governing: nil)
+        XCTAssertEqual(before.map(\.value), ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(before.last?.label, "Extra")
+
+        let learned = AssistantModelOptions.discoveredEffortRows(
+            kind: .antigravity, governing: neon, includingCurrent: "xhigh")
+        XCTAssertEqual(learned.map(\.value), ["low", "high", "xhigh"])
+        XCTAssertEqual(learned.last?.label, "Extra")
+        XCTAssertEqual(
+            AssistantModelOptions.discoveredEffortRows(kind: .antigravity, governing: neon, includingCurrent: "high")
+                .map(\.value),
+            ["low", "high"])
+        let future = AssistantModelOptions.discoveredEffortRows(
+            kind: .antigravity, governing: neon, includingCurrent: "ultra")
+        XCTAssertEqual(future.last?.label, "Ultra")
+    }
+
+    /// Empty before the first conversation (the menu then says models appear
+    /// after the first message); a stored pick stays selectable meanwhile.
+    func testAntigravityModelRowsAreDiscoveredOnly() {
+        XCTAssertTrue(AssistantModelOptions.discoveredModelRows(
+            models: [], pinned: nil, runtimeName: "Antigravity").isEmpty)
+        let pending = AssistantModelOptions.discoveredModelRows(
+            models: [], pinned: "gemini-4-carbon", runtimeName: "Antigravity")
+        XCTAssertEqual(pending.map(\.value), ["gemini-4-carbon"])
+        let learned = AssistantModelOptions.discoveredModelRows(
+            models: [neon], pinned: "gemini-4-carbon", runtimeName: "Antigravity")
+        XCTAssertEqual(learned.map(\.value), ["gemini-4-neon", "gemini-4-carbon"])
+        XCTAssertEqual(learned.last?.label, "gemini-4-carbon — not offered by Antigravity")
+    }
+
+    /// Pickers list Antigravity only while its gate is on, but keep a hidden
+    /// backend that is already selected so the selection always has a row.
+    func testPickerChoicesFollowTheGateAndKeepTheCurrentBackend() {
+        XCTAssertEqual(AgentProviderKind.enabledCases(antigravityEnabled: false), [.claude, .codex])
+        XCTAssertEqual(AgentProviderKind.enabledCases(antigravityEnabled: true), [.claude, .codex, .antigravity])
+        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: false, keeping: .codex), [.claude, .codex])
+        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: false, keeping: .antigravity),
+                       [.claude, .codex, .antigravity])
+        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: true, keeping: .claude),
+                       [.claude, .codex, .antigravity])
+        XCTAssertEqual(AgentProviderKind.managedInstallationProviders(antigravityEnabled: true),
+                       [.codex, .claude, .antigravity], "Setup lists every enabled provider")
+    }
+
+    /// Antigravity hides the web, user-tools, and sandbox controls.
+    func testAntigravityHidesWebUserToolsAndSandboxControls() {
+        let descriptor = AgentProviderKind.antigravity.descriptor
+        XCTAssertFalse(descriptor.supportsWebToggle)
+        XCTAssertFalse(descriptor.supportsUserTools)
+        XCTAssertFalse(descriptor.supportsSandbox)
+        XCTAssertTrue(descriptor.discoversModels)
+        XCTAssertTrue(descriptor.learnsModelsFromConversations)
+    }
 }
 #endif

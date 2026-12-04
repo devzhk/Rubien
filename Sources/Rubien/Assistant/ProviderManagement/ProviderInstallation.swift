@@ -86,13 +86,21 @@ extension AgentProviderKind {
             .displayedProcedure
     }
 
-    /// Arguments for the provider's own sign-in command, or nil when Rubien has
-    /// no sign-in route for it.
+    /// Arguments for the provider's own sign-in command, or nil when it has none.
+    /// Antigravity signs in through ACP `authenticate` instead (`AntigravitySignIn`);
+    /// its Terminal fallback is plain interactive `agy`.
     var loginArguments: [String]? {
         switch self {
         case .claude: ["auth", "login"]
         case .codex: ["login"]
         case .antigravity: nil
+        }
+    }
+    /// Whether Rubien can run a sign-in for this provider.
+    var hasSignInRoute: Bool {
+        switch self {
+        case .claude, .codex: loginArguments != nil
+        case .antigravity: true
         }
     }
     func setupCandidates(home: URL) -> [String] {

@@ -35,6 +35,13 @@ struct RubienSettingsView: View {
     @State private var codexCatalogModels: [CodexModelInfo] = []
     /// Prevent an older catalog lookup from overwriting a newer setup result.
     @State private var codexCatalogLoadGeneration = 0
+    /// Antigravity's models as learned from this agy version's conversations
+    /// (`AntigravityModelCatalog`); empty before the first one.
+    @State private var antigravityCatalogModels: [AgentModelInfo] = []
+    @State private var antigravityCatalogLoadGeneration = 0
+    /// Observed so the provider picker follows Antigravity's hidden gate at once.
+    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey)
+    private var antigravityEnabled = false
     @State private var defaultCodexSandbox: CodexSandbox = .readOnly
     @State private var defaultWebAccess = true
     @State private var defaultAutoApprove = false
@@ -716,7 +723,8 @@ struct RubienSettingsView: View {
             get: {
                 switch defaultProvider {
                 case .codex: effectiveDefaultCodexModel
-                case .claude, .antigravity: defaultModel
+                case .antigravity: effectiveDefaultAntigravityModel
+                case .claude: defaultModel
                 }
             },
             set: { defaultModel = $0 }
@@ -802,14 +810,22 @@ struct RubienSettingsView: View {
             case .claude:
                 ProviderSetupCard(model: .claude)
             case .antigravity:
-                ProviderSetupCard(model: .antigravity)
+                ProviderSetupCard(model: .antigravity) { availability in
+                    if availability?.isInstalled == true { loadAntigravityCatalog() }
+                    else { antigravityCatalogLoadGeneration += 1; antigravityCatalogModels = [] }
+                }
             }
         } header: {
             Text(String(localized: "Connection", bundle: .module))
         } footer: {
-            Text(String(localized: "Rubien uses your existing Claude Code or Codex sign-in.", bundle: .module))
-            if defaultProvider == .codex {
-                Text(String(localized: "Codex uses your ~/.codex account and stores conversations there, not in Rubien.", bundle: .module))
+            switch defaultProvider {
+            case .claude, .codex:
+                Text(String(localized: "Rubien uses your existing Claude Code or Codex sign-in.", bundle: .module))
+                if defaultProvider == .codex {
+                    Text(String(localized: "Codex uses your ~/.codex account and stores conversations there, not in Rubien.", bundle: .module))
+                }
+            case .antigravity:
+                Text(String(localized: "Rubien uses your Antigravity Google sign-in. Its Antigravity conversations, settings, and MCP servers stay in Rubien’s own folder, separate from ~/.gemini.", bundle: .module))
             }
         }
     }
@@ -817,8 +833,7 @@ struct RubienSettingsView: View {
     /// Enabled backends (a gated one is absent), plus the stored default if it is
     /// hidden, so the Picker always has a matching selection.
     private var settingsProviderChoices: [AgentProviderKind] {
-        let enabled = AgentProviderKind.enabledCases
-        return enabled.contains(defaultProvider) ? enabled : enabled + [defaultProvider]
+        AgentProviderKind.pickerChoices(antigravityEnabled: antigravityEnabled, keeping: defaultProvider)
     }
 
     private func settingsProviderLabel(_ kind: AgentProviderKind) -> String {
@@ -829,13 +844,31 @@ struct RubienSettingsView: View {
         }
     }
 
-    /// Antigravity's discovered catalog arrives with its provider; until then the
-    /// picker offers only the stored pick, or the runtime's own default.
+    /// Like Codex: an unpinned default shows the first discovered model, which is
+    /// Antigravity's own default (`AntigravityModelCatalog` lists it first).
+    private var effectiveDefaultAntigravityModel: String {
+        defaultModel.isEmpty ? (antigravityCatalogModels.first?.id ?? "") : defaultModel
+    }
+
+    /// Discovered rows once a conversation has taught Rubien this agy version's
+    /// models; until then only the stored pick, or a neutral placeholder.
     private var settingsAntigravityModelRows: [(label: String, value: String)] {
-        if defaultModel.isEmpty {
-            return [(label: String(localized: "Antigravity default", bundle: .module), value: "")]
+        var rows = AssistantModelOptions.discoveredModelRows(
+            models: antigravityCatalogModels,
+            pinned: defaultModel.isEmpty ? nil : defaultModel,
+            runtimeName: "Antigravity")
+            .map { (label: $0.label, value: $0.value ?? "") }
+        if rows.isEmpty {
+            rows.append((label: String(localized: "Antigravity default", bundle: .module), value: ""))
         }
-        return [(label: defaultModel, value: defaultModel)]
+        return rows
+    }
+
+    private var settingsAntigravityEffortRows: [(label: String, value: String)] {
+        AssistantModelOptions.discoveredEffortRows(
+            kind: .antigravity,
+            governing: antigravityCatalogModels.first { $0.id == effectiveDefaultAntigravityModel },
+            includingCurrent: defaultEffort.isEmpty ? nil : defaultEffort)
     }
 
     private var assistantDefaultsSection: some View {
@@ -875,7 +908,7 @@ struct RubienSettingsView: View {
                         Text($0.label).tag($0.value)
                     }
                 case .antigravity:
-                    ForEach(AssistantModelOptions.efforts(for: .antigravity), id: \.value) {
+                    ForEach(settingsAntigravityEffortRows, id: \.value) {
                         Text($0.label).tag($0.value)
                     }
                 }
@@ -883,20 +916,33 @@ struct RubienSettingsView: View {
                 Text(String(localized: "Reasoning effort", bundle: .module))
             }
 
-            Toggle(isOn: $defaultWebAccess) {
-                Text(String(localized: "Web search", bundle: .module))
+            // Shared preferences, shown only for a backend that honors them.
+            if defaultProvider.descriptor.supportsWebToggle {
+                Toggle(isOn: $defaultWebAccess) {
+                    Text(String(localized: "Web search", bundle: .module))
+                }
             }
 
-            Toggle(isOn: $defaultLoadUserTools) {
-                Text(String(localized: "Use connected apps, plugins, and MCP tools", bundle: .module))
+            if defaultProvider.descriptor.supportsUserTools {
+                Toggle(isOn: $defaultLoadUserTools) {
+                    Text(String(localized: "Use connected apps, plugins, and MCP tools", bundle: .module))
+                }
             }
         } header: {
             Text(String(localized: "Defaults for new conversations", bundle: .module))
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(String(localized: "Only applies to new conversations.", bundle: .module))
-                Text(String(localized: "Claude: loads your plugins, settings, and MCP servers.", bundle: .module))
-                Text(String(localized: "Codex: enables connected apps and plugins; MCP servers are already loaded.", bundle: .module))
+                switch defaultProvider {
+                case .claude, .codex:
+                    Text(String(localized: "Claude: loads your plugins, settings, and MCP servers.", bundle: .module))
+                    Text(String(localized: "Codex: enables connected apps and plugins; MCP servers are already loaded.", bundle: .module))
+                case .antigravity:
+                    if antigravityCatalogModels.isEmpty {
+                        Text(String(localized: "Antigravity’s models appear after your first message.", bundle: .module))
+                    }
+                    Text(String(localized: "Antigravity: web search is always on, and your own Antigravity plugins, settings, and MCP servers aren’t loaded.", bundle: .module))
+                }
             }
         }
     }
@@ -914,7 +960,7 @@ struct RubienSettingsView: View {
             }
 
             Picker(selection: $defaultAutoApprove) {
-                if defaultLoadUserTools {
+                if defaultLoadUserTools && defaultProvider.descriptor.supportsUserTools {
                     Text(String(localized: "Use agent permissions", bundle: .module)).tag(false)
                 } else {
                     Text(String(localized: "Ask before writes", bundle: .module)).tag(false)
@@ -1266,6 +1312,20 @@ struct RubienSettingsView: View {
                 .visibleModels
             guard generation == codexCatalogLoadGeneration else { return }  // superseded by a newer load
             codexCatalogModels = models
+        }
+    }
+
+    /// Antigravity's catalog for the installed agy version, as learned from its
+    /// conversations. Reads a cache; never opens a session or spends a model call.
+    private func loadAntigravityCatalog() {
+        antigravityCatalogLoadGeneration += 1
+        let generation = antigravityCatalogLoadGeneration
+        let override = AgentProviderKind.antigravity.binaryPathOverride
+        Task { @MainActor in
+            let models = await AntigravityProvider(executableOverride: override)
+                .availableModels()?.visibleModels ?? []
+            guard generation == antigravityCatalogLoadGeneration else { return }
+            antigravityCatalogModels = models
         }
     }
 

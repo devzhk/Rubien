@@ -371,20 +371,34 @@ final class AntigravityProviderTests: XCTestCase {
 
     // MARK: Failures
 
-    func testAuthenticationRequiredFailsTheTurnAndReportsSignedOutOnce() async throws {
+    /// `-32000` sets the signed-out state shared with the setup card
+    /// (`AntigravityAuthState`); it stays until a session opens again (or a
+    /// sign-in or the user's Recheck clears it).
+    func testAuthenticationRequiredFailsTheTurnAndKeepsSignedOutUntilASessionOpens() async throws {
         let workspace = try makeWorkspace()
         try writeConfig(["newError": ["code": -32000, "message": "Authentication required"]], into: workspace)
-        let provider = try makeProvider()
+        let home = try makeScratchDirectory("agy auth home")
+        let auth = AntigravityAuthState.forHome(home)
+        let provider = try makeProvider(home: home)
 
         let events = try await runTurn(provider, turn(workspace: workspace))
 
-        XCTAssertTrue(events.contains { if case .providerNotice(let text) = $0 { return text.contains("signed in") }; return false })
+        XCTAssertTrue(events.contains { if case .providerNotice(let text) = $0 { return text.contains("Sign in from Settings") }; return false })
         XCTAssertEqual(events.last, .turnCompleted(outcome: .failed, usage: nil))
-        let signedOut = await provider.isAvailable()
-        XCTAssertTrue(signedOut.isInstalled)
-        XCTAssertFalse(signedOut.isAuthenticated)
-        let rechecked = await provider.isAvailable()
-        XCTAssertTrue(rechecked.isReady, "Recheck after signing in clears the state")
+        XCTAssertTrue(auth.isSignedOut)
+        for _ in 0..<2 {
+            let signedOut = await provider.isAvailable()
+            XCTAssertTrue(signedOut.isInstalled)
+            XCTAssertFalse(signedOut.isAuthenticated, "Reported until cleared, not once")
+            XCTAssertEqual(signedOut.unavailableReason, AntigravityAuthState.signedOutReason)
+        }
+
+        try writeConfig([:], into: workspace)
+        let next = try await runTurn(provider, turn(workspace: workspace))
+        XCTAssertEqual(next.last, .turnCompleted(outcome: .succeeded, usage: next.usage))
+        XCTAssertFalse(auth.isSignedOut, "A session that opens proves the sign-in")
+        let ready = await provider.isAvailable()
+        XCTAssertTrue(ready.isReady)
     }
 
     func testExecutorErrorTextFailsTheTurn() async throws {

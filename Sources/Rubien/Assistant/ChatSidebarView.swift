@@ -181,6 +181,9 @@ struct ChatSurfaceView: View {
     /// Settings → Assistant → Text size; the composer types at this size.
     @AppStorage(RubienPreferences.assistantChatTextSizeKey)
     private var chatTextSize = AssistantChatTextSize.defaultPointSize
+    /// Observed so the backend picker follows Antigravity's hidden gate at once.
+    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey)
+    private var antigravityEnabled = false
     @Environment(\.colorScheme) private var colorScheme
 
     // The surface's modifiers are split across `layout`, `sessionObservingLayout`
@@ -242,6 +245,12 @@ struct ChatSurfaceView: View {
         .sheet(isPresented: $showingProviderSetup, onDismiss: {
             Task { await session.recheckAvailability() }
         }) { AssistantSetupView() }
+        // Antigravity's signed-out state is learned from turns and sign-ins
+        // (`AntigravityAuthState`); recheck so the setup block follows it.
+        .onReceive(NotificationCenter.default.publisher(for: AntigravityAuthState.didChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+            if session.providerKind == .antigravity { Task { await session.recheckAvailability() } }
+        }
     }
 
     /// The document-card chooser sheet, kept in its own small property so the
@@ -467,15 +476,19 @@ struct ChatSurfaceView: View {
                 session.isResponding
                     || session.isRehomingAttachments
                     || session.hasAttachmentRehomeFailure)
-            Divider()
-            Toggle(isOn: $session.webAccess) {
-                Label {
-                    Text("Web search")
-                } icon: {
-                    // The clean thin wireframe globe (Claude's style) — pin the
-                    // regular weight so the menu doesn't render it heavier.
-                    Image(systemName: "globe")
-                        .font(.system(size: 14, weight: .regular))
+            // A backend whose web access cannot be turned off (Antigravity) has
+            // no toggle: web search is always on there.
+            if session.providerKind.descriptor.supportsWebToggle {
+                Divider()
+                Toggle(isOn: $session.webAccess) {
+                    Label {
+                        Text("Web search")
+                    } icon: {
+                        // The clean thin wireframe globe (Claude's style) — pin the
+                        // regular weight so the menu doesn't render it heavier.
+                        Image(systemName: "globe")
+                            .font(.system(size: 14, weight: .regular))
+                    }
                 }
             }
         } label: {
@@ -494,7 +507,9 @@ struct ChatSurfaceView: View {
         )
         .onHover { plusMenuHovered = $0 }
         .animation(.easeOut(duration: 0.12), value: plusMenuHovered)
-        .help("Tools — web search" + (session.webAccess ? " (on)" : " (off)"))
+        .help(session.providerKind.descriptor.supportsWebToggle
+              ? "Tools — web search" + (session.webAccess ? " (on)" : " (off)")
+              : "Add files or photos — web search is always on for \(session.providerKind.displayName)")
     }
 
     private func iconButton(_ systemName: String, help: String, action: @escaping () -> Void) -> some View {
@@ -767,7 +782,9 @@ struct ChatSurfaceView: View {
             // Only the two facts a new user can't guess: the Selection→Ask
             // affordance and the web toggle. (That the assistant reads THIS
             // document is already the headline's promise — don't re-explain it.)
-            Text("Select text and click \(Image(systemName: "bubble.left.and.text.bubble.right")) to quote it here. Toggle web search in the + menu.")
+            Text(session.providerKind.descriptor.supportsWebToggle
+                 ? "Select text and click \(Image(systemName: "bubble.left.and.text.bubble.right")) to quote it here. Toggle web search in the + menu."
+                 : "Select text and click \(Image(systemName: "bubble.left.and.text.bubble.right")) to quote it here.")
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -824,6 +841,14 @@ struct ChatSurfaceView: View {
             return AssistantSetupCopy(
                 title: "Codex is installed but not signed in.",
                 detail: "Sign in from assistant setup, or run codex login in Terminal and recheck.")
+        case (.antigravity, false, _):
+            return AssistantSetupCopy(
+                title: "Antigravity CLI wasn’t found.",
+                detail: "Install Antigravity from assistant setup or set the binary path in Settings → Assistant, then recheck.")
+        case (.antigravity, true, false):
+            return AssistantSetupCopy(
+                title: "Antigravity is installed but not signed in.",
+                detail: "Sign in from assistant setup, or run agy in Terminal, choose Sign in with Google, then recheck.")
         default:
             return AssistantSetupCopy(
                 title: "\(session.providerKind.displayName) is unavailable.",
@@ -848,6 +873,9 @@ struct ChatSurfaceView: View {
             Button("Set up assistant…") { showingProviderSetup = true }
                 .buttonStyle(SettingsActionButtonStyle())
             Button {
+                // An explicit Recheck after signing in through Terminal: Antigravity
+                // learns sign-outs only from turns, so clear that state first.
+                if session.providerKind == .antigravity { AntigravityAuthState.standard.markSignedIn() }
                 Task { await session.recheckAvailability() }
             } label: {
                 Text("Recheck")
@@ -1536,8 +1564,7 @@ struct ChatSurfaceView: View {
     /// The enabled backends (a gated one is absent), plus the conversation's own
     /// backend if it is hidden, so the picker always has a matching selection.
     private var providerChoices: [AgentProviderKind] {
-        let enabled = AgentProviderKind.enabledCases
-        return enabled.contains(session.providerKind) ? enabled : enabled + [session.providerKind]
+        AgentProviderKind.pickerChoices(antigravityEnabled: antigravityEnabled, keeping: session.providerKind)
     }
 
     private func providerPickerText(_ density: ControlRowDensity) -> Text {
@@ -1581,7 +1608,12 @@ struct ChatSurfaceView: View {
                 includingCurrent: session.effortOverride)
                 .map { (label: $0.label, value: Optional($0.value)) }
         case .antigravity:
-            return AssistantModelOptions.efforts(for: .antigravity)
+            // The governing model's discovered thinking levels, else the
+            // descriptor's four, keeping an unlisted current value visible.
+            return AssistantModelOptions.discoveredEffortRows(
+                kind: .antigravity,
+                governing: session.governingCodexModel,
+                includingCurrent: session.effortOverride)
                 .map { (label: $0.label, value: Optional($0.value)) }
         }
     }
