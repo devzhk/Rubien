@@ -6,8 +6,9 @@ import Combine
 final class ProviderUpdateModel: ObservableObject {
     static let codex = ProviderUpdateModel(provider: .codex)
     static let claude = ProviderUpdateModel(provider: .claude)
-    /// Antigravity's own model. It has no release source yet, so a check reports
-    /// release checks as unavailable instead of borrowing another provider's.
+    /// Antigravity's own model: a native install checks its public GitHub release.
+    /// Scheduled checks and notices reach it only through
+    /// `managedInstallationProviders`, so nothing runs while its gate is off.
     static let antigravity = ProviderUpdateModel(provider: .antigravity)
     static func shared(_ provider: AgentProviderKind) -> ProviderUpdateModel {
         switch provider {

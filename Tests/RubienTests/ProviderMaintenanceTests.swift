@@ -868,6 +868,195 @@ final class ProviderMaintenanceTests: XCTestCase {
             XCTAssertTrue(model.stage?.contains("Updated to 0.160.0") == true, model.stage ?? "no status")
         }
     }
+
+    // MARK: Antigravity native updates (`agy update`)
+
+    private struct AntigravityFixture: Sendable {
+        let home: URL
+        let launcher: URL
+        let installation: ProviderInstallation
+        let snapshot: ProviderReleaseSnapshot
+    }
+
+    /// A stand-in for the official install: one regular file at `<home>/.local/bin/agy`.
+    private func antigravityFixture(_ name: String = "agy-home", installed: String = "1.5.23",
+                                    available: String = "1.5.24") throws -> AntigravityFixture {
+        let home = root.appendingPathComponent(name)
+        let launcher = try write(name + "/.local/bin/agy", "#!/bin/sh\necho \(installed)\n")
+        let fingerprint = try XCTUnwrap(ProviderBinaryFingerprint.read(launcher.path))
+        return AntigravityFixture(home: home, launcher: launcher,
+            installation: .init(state: .found, path: launcher.path, hint: .native, detail: nil),
+            snapshot: .init(installedVersion: installed, availableVersion: available, source: .antigravityNative,
+                            fingerprint: fingerprint, checkedAt: Date()))
+    }
+
+    private func makeAntigravityPlan(_ f: AntigravityFixture, installation: ProviderInstallation? = nil,
+                                     snapshot: ProviderReleaseSnapshot? = nil) async throws -> ProviderMaintenancePlan {
+        try await ProviderMaintenancePlanner.make(provider: .antigravity, installation: installation ?? f.installation,
+            snapshot: snapshot ?? f.snapshot, home: f.home, run: { request in
+                XCTFail("Planning an agy update runs no command: \(request.executable)")
+                return .init(exitCode: 1, timedOut: false, output: "", truncated: false)
+            })
+    }
+
+    func testNativeAntigravityPlanRunsExactlyAgyUpdate() async throws {
+        let f = try antigravityFixture()
+        let plan = try await makeAntigravityPlan(f)
+        XCTAssertEqual(plan.provider, .antigravity)
+        XCTAssertEqual(plan.method, .antigravityNative)
+        XCTAssertEqual(plan.launcher, f.launcher.path)
+        XCTAssertEqual(plan.executable, f.launcher.path)
+        XCTAssertEqual(plan.arguments, ["update"], "No flags: agy update rejects --gemini-dir and has no check-only mode")
+        XCTAssertEqual(plan.command, ProviderInstallerPlan.quote(f.launcher.path) + " 'update'")
+        XCTAssertEqual(plan.root, f.home.appendingPathComponent(".local/bin").path)
+        XCTAssertEqual(plan.identity, ProviderUpdateStore.key(provider: .antigravity, path: plan.root))
+        XCTAssertNil(plan.packageManager)
+        XCTAssertEqual(plan.previousVersion, "1.5.23")
+        XCTAssertEqual(plan.targetVersion, "1.5.24")
+        XCTAssertEqual(plan.environment["HOME"], f.home.path)
+        XCTAssertEqual(plan.environment["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+        XCTAssertNil(plan.environment["GEMINI_CLI_HOME"])
+        XCTAssertFalse(plan.allowsAutomaticInstall, "Update now is always the user's choice")
+        XCTAssertFalse(plan.needsUsageExclusion, "A live agy acp keeps working when its binary is replaced")
+        XCTAssertTrue(plan.unchanged())
+        try "#!/bin/sh\necho 1.5.24\n".write(to: f.launcher, atomically: true, encoding: .utf8)
+        XCTAssertFalse(plan.unchanged())
+    }
+
+    func testAntigravityPlanRejectsOtherLocationsAndUnverifiedOwners() async throws {
+        func assertInstructionsOnly(_ f: AntigravityFixture, installation: ProviderInstallation? = nil,
+                                    snapshot: ProviderReleaseSnapshot? = nil, _ message: String,
+                                    line: UInt = #line) async {
+            do {
+                _ = try await makeAntigravityPlan(f, installation: installation, snapshot: snapshot)
+                XCTFail("Expected instructions only: \(message)", line: line)
+            } catch ProviderMutationError.unsupported {
+            } catch {
+                XCTFail("Unexpected \(error) for \(message)", line: line)
+            }
+        }
+        // Another location, even one that reads as native.
+        let f = try antigravityFixture()
+        let other = try write("agy-home/tools/agy", "#!/bin/sh\necho 1.5.23\n")
+        let otherSnapshot = ProviderReleaseSnapshot(installedVersion: "1.5.23", availableVersion: "1.5.24", source: .antigravityNative,
+            fingerprint: try XCTUnwrap(ProviderBinaryFingerprint.read(other.path)), checkedAt: Date())
+        await assertInstructionsOnly(f, installation: .init(state: .found, path: other.path, hint: .native, detail: nil),
+                                     snapshot: otherSnapshot, "custom location")
+        // Package-manager or unknown installs at the official path.
+        for hint: ProviderInstallation.MethodHint in [.npm, .homebrew, .unknown] {
+            await assertInstructionsOnly(f, installation: .init(state: .found, path: f.launcher.path, hint: hint, detail: nil),
+                                         hint.rawValue)
+        }
+        // A link at the launcher path is not the installer's single regular file.
+        let linked = root.appendingPathComponent("linked-home")
+        let real = try write("linked-home/.local/bin/agy-real", "#!/bin/sh\necho 1.5.23\n")
+        let link = linked.appendingPathComponent(".local/bin/agy")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let linkedFixture = AntigravityFixture(home: linked, launcher: link,
+            installation: .init(state: .found, path: link.path, hint: .native, detail: nil),
+            snapshot: .init(installedVersion: "1.5.23", availableVersion: "1.5.24", source: .antigravityNative,
+                            fingerprint: try XCTUnwrap(ProviderBinaryFingerprint.read(link.path)), checkedAt: Date()))
+        await assertInstructionsOnly(linkedFixture, "symlinked launcher")
+        // The updater must be able to replace the binary in its directory.
+        let locked = try antigravityFixture("locked-home")
+        let directory = locked.launcher.deletingLastPathComponent().path
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory) }
+        await assertInstructionsOnly(locked, "read-only directory")
+        // A replaced binary invalidates the release snapshot's fingerprint.
+        let replaced = try antigravityFixture("replaced-home")
+        try "#!/bin/sh\necho 1.5.24\n".write(to: replaced.launcher, atomically: true, encoding: .utf8)
+        do {
+            _ = try await makeAntigravityPlan(replaced)
+            XCTFail("A changed binary must be rechecked")
+        } catch ProviderMutationError.changed {}
+    }
+
+    func testAntigravityUpdateOutcomeClassification() async throws {
+        let plan = try await makeAntigravityPlan(try antigravityFixture())
+        func version(_ value: String) -> ProviderReleaseVersion { ProviderReleaseVersion(value)! }
+        XCTAssertEqual(plan.outcome(exitCode: 0, timedOut: false, installed: version("1.5.24")),
+                       .updated("Updated to 1.5.24. New conversations will use this version."))
+        // Its updater picks the release; a newer or older-than-GitHub one is still an update.
+        XCTAssertEqual(plan.outcome(exitCode: 0, timedOut: false, installed: version("1.5.25")),
+                       .updated("Updated to 1.5.25. New conversations will use this version."))
+        let lagging = try await makeAntigravityPlan(try antigravityFixture("lagging-home", available: "1.5.26"))
+        XCTAssertEqual(lagging.outcome(exitCode: 0, timedOut: false, installed: version("1.5.24")),
+                       .updated("Updated to 1.5.24. New conversations will use this version."))
+        // Exit 0 with the same version: "You are already on the latest version."
+        guard case .alreadyCurrent(let current) = plan.outcome(exitCode: 0, timedOut: false, installed: version("1.5.23")) else {
+            return XCTFail("An unchanged version is a no-op")
+        }
+        XCTAssertTrue(current.contains("already up to date (1.5.23)"), current)
+        // Exit 1 reports the version read back afterwards, including a concurrent winner's.
+        for installed in ["1.5.23", "1.5.24"] {
+            guard case .failed(let message) = plan.outcome(exitCode: 1, timedOut: false, installed: version(installed)) else {
+                return XCTFail("Exit 1 is a failure")
+            }
+            XCTAssertTrue(message.contains("Installed version: \(installed)"), message)
+            XCTAssertTrue(message.contains("another update"), message)
+        }
+        guard case .failed(let timeout) = plan.outcome(exitCode: nil, timedOut: true, installed: version("1.5.23")) else {
+            return XCTFail("A timeout is a failure")
+        }
+        XCTAssertTrue(timeout.contains("did not finish successfully"), timeout)
+
+        // Other methods keep their classification.
+        let codex = try fixture()
+        let npm = try await ProviderMaintenancePlanner.make(provider: .codex, installation: codex.installation,
+            snapshot: codex.snapshot, home: root, run: { codex.probe($0) })
+        guard case .failed(let older) = npm.outcome(exitCode: 0, timedOut: false, installed: version("0.155.0")) else {
+            return XCTFail("npm installs the requested version")
+        }
+        XCTAssertTrue(older.contains("older than the requested release"), older)
+        guard case .alreadyCurrent(let unchanged) = npm.outcome(exitCode: 0, timedOut: false, installed: version("0.153.4")) else {
+            return XCTFail("Unchanged npm version")
+        }
+        XCTAssertTrue(unchanged.hasPrefix("No update applied."), unchanged)
+    }
+
+    @MainActor
+    func testAntigravityUpdateNowReportsEachOutcome() async throws {
+        let cases: [(exit: Int32, after: String, expected: String)] = [
+            (0, "1.5.24", "Updated to 1.5.24"),
+            (0, "1.5.23", "already up to date (1.5.23)"),
+            (1, "1.5.23", "Installed version: 1.5.23"),
+        ]
+        for (index, item) in cases.enumerated() {
+            let f = try antigravityFixture("outcome-\(index)")
+            let installed = LockedBox("1.5.23")
+            let updates = LockedBox(0)
+            let refreshed = LockedBox(false)
+            let model = ProviderUpdateActionModel(provider: .antigravity, root: root.appendingPathComponent("actions-\(index)"),
+                home: f.home, override: { f.launcher.path }, discover: { _, _, _ in f.installation },
+                refreshed: { refreshed.set(true) }, run: { request in
+                    XCTAssertEqual(request.executable, f.launcher.path, "Only the verified launcher runs")
+                    XCTAssertNil(request.maintenanceOwner)
+                    switch request.arguments {
+                    case ["update"]:
+                        updates.set(updates.get() + 1)
+                        XCTAssertEqual(request.environment["HOME"], f.home.path)
+                        installed.set(item.after)
+                        return .init(exitCode: item.exit, timedOut: false,
+                                     output: item.exit == 0 ? "Update successful!" : "update failed", truncated: false)
+                    case ["--version"]:
+                        return .init(exitCode: 0, timedOut: false, output: installed.get(), truncated: false)
+                    default:
+                        XCTFail("Unexpected command \(request.arguments)")
+                        return .init(exitCode: 1, timedOut: false, output: "", truncated: false)
+                    }
+                })
+            await model.prepare(installation: f.installation, snapshot: f.snapshot)
+            XCTAssertTrue(model.canUpdate, model.explanation ?? "no plan")
+            XCTAssertEqual(model.plan?.arguments, ["update"])
+            model.update()
+            try await waitUntilIdle(model)
+            XCTAssertEqual(updates.get(), 1)
+            XCTAssertTrue(refreshed.get())
+            XCTAssertTrue(model.stage?.contains(item.expected) == true, model.stage ?? "no status")
+            XCTAssertNil(model.plan, "A finished run is rechecked before another update is offered")
+        }
+    }
 }
 
 private actor MaintenanceTestGate {

@@ -627,6 +627,148 @@ final class ProviderSetupTests: XCTestCase {
         await provider.shutdownAndWaitForTesting()
     }
 
+    // MARK: Antigravity
+
+    func testAntigravityDownloadAcceptsOnlyItsOwnHost() throws {
+        let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .antigravity, directory: directory))
+        try "#!/bin/bash\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
+        try "HTTP/2 200\r\ncontent-type: application/x-sh\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try plan.inspectDownload().sourceURL.absoluteString, "https://antigravity.google/cli/install.sh")
+        try "HTTP/2 302\r\nLocation: /cli/install-v2.sh\r\nHTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try plan.inspectDownload().sourceURL.absoluteString, "https://antigravity.google/cli/install-v2.sh")
+        // The script's own release host is never a redirect target for the script itself.
+        for location in ["https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/install.sh",
+                         "https://example.com/install.sh", "http://antigravity.google/cli/install.sh",
+                         "https://user@antigravity.google/cli/install.sh", "https://claude.ai/install.sh"] {
+            try "HTTP/2 302\r\nLocation: \(location)\r\nHTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try plan.validateDownload(), location)
+        }
+    }
+
+    @MainActor
+    func testSuccessfulFakeAntigravityInstallVerifiesRegularFileAndVersion() async throws {
+        let calls = SetupCallRecorder()
+        let home = directory!
+        let binary = home.appendingPathComponent(".local/bin/agy")
+        let store = ProviderSetupStore(root: home.appendingPathComponent("state"))
+        let environment = ProviderSetupEnvironment.make(provider: .antigravity, host: ["HOME": home.path])
+        let model = ProviderSetupModel(provider: .antigravity, store: store, home: home,
+            run: { request in
+                XCTAssertEqual(request.environment["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+                let executable = request.executable
+                await calls.record(executable)
+                if executable == "/usr/bin/curl" {
+                    let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .antigravity, directory: request.directory))
+                    XCTAssertEqual(request.arguments, plan.downloadArguments)
+                    try "#!/bin/bash\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
+                    try "HTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+                } else if executable == "/bin/bash" {
+                    try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data("fake agy".utf8).write(to: binary)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+                } else {
+                    XCTAssertEqual(request.arguments, ["--version"], "Verification runs exactly agy --version")
+                }
+                return ProviderCommandResult(exitCode: 0, timedOut: false, output: "1.5.24", truncated: false)
+            }, environment: { _ in environment }, discover: { _, _ in
+                let exists = FileManager.default.fileExists(atPath: binary.path)
+                return .init(state: exists ? .found : .missing, path: exists ? binary.path : nil,
+                             hint: exists ? .native : .notInstalled, detail: nil)
+            }, probe: { _, _ in .installed(version: "1.5.24", path: binary.path) })
+        await model.refresh()
+        XCTAssertTrue(model.canInstall)
+        model.install()
+        try await waitUntilIdle(model)
+        let record = try XCTUnwrap(store.read(provider: .antigravity))
+        XCTAssertTrue(record.succeeded, model.message ?? "")
+        XCTAssertEqual(record.version, "1.5.24")
+        XCTAssertEqual(record.path, binary.path)
+        XCTAssertEqual(record.fingerprint?.target, binary.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.root.appendingPathComponent("antigravity-receipt.json").path))
+        XCTAssertEqual(model.availability?.isReady, true)
+        XCTAssertFalse(model.canSignIn)
+        let executed = await calls.all()
+        XCTAssertEqual(executed, ["/usr/bin/curl", "/bin/bash", binary.path])
+    }
+
+    @MainActor
+    func testAntigravityInstallRejectsLinkedLauncherBeforeVersionCheck() async throws {
+        let calls = SetupCallRecorder()
+        let home = directory!
+        let binary = home.appendingPathComponent(".local/bin/agy")
+        let elsewhere = home.appendingPathComponent(".local/bin/agy-real")
+        let store = ProviderSetupStore(root: home.appendingPathComponent("state"))
+        let model = ProviderSetupModel(provider: .antigravity, store: store, home: home,
+            run: { request in
+                await calls.record(request.executable)
+                if request.executable == "/usr/bin/curl" {
+                    let plan = try XCTUnwrap(ProviderInstallerPlan(provider: .antigravity, directory: request.directory))
+                    try "#!/bin/bash\nexit 0\n".write(to: plan.script, atomically: true, encoding: .utf8)
+                    try "HTTP/2 200\r\n".write(to: plan.headers, atomically: true, encoding: .utf8)
+                } else if request.executable == "/bin/bash" {
+                    try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data("fake agy".utf8).write(to: elsewhere)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: elsewhere.path)
+                    try FileManager.default.createSymbolicLink(at: binary, withDestinationURL: elsewhere)
+                }
+                return ProviderCommandResult(exitCode: 0, timedOut: false, output: "1.5.24", truncated: false)
+            }, environment: { _ in ["HOME": home.path] }, discover: { _, _ in
+                let exists = FileManager.default.fileExists(atPath: binary.path)
+                return .init(state: exists ? .found : .missing, path: exists ? binary.path : nil, hint: .unknown, detail: nil)
+            }, probe: { _, _ in .installed(version: "1.5.24", path: binary.path) })
+        await model.refresh(); model.install(); try await waitUntilIdle(model)
+        XCTAssertEqual(store.read(provider: .antigravity)?.succeeded, false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.root.appendingPathComponent("antigravity-receipt.json").path))
+        let executed = await calls.all()
+        XCTAssertEqual(executed, ["/usr/bin/curl", "/bin/bash"], "An unverified launcher is never run")
+        XCTAssertFalse(AgentProviderKind.antigravity.isVerifiedNativeTarget(elsewhere.path, home: home))
+        XCTAssertFalse(AgentProviderKind.antigravity.isVerifiedNativeTarget(binary.path, home: home),
+                       "A link at the launcher path is not the installer's regular file")
+    }
+
+    func testAntigravityAvailabilityIsVersionOnly() async throws {
+        let store = ProviderSetupStore(root: directory.appendingPathComponent("state"))
+        let path = "/fake/.local/bin/agy"
+        let found = ProviderInstallation(state: .found, path: path, hint: .native, detail: nil)
+        let ready = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in found }, version: { provider, probed in
+                XCTAssertEqual(provider, .antigravity)
+                XCTAssertEqual(probed, path)
+                return "1.5.24"
+            })
+        XCTAssertEqual(ready, .installed(version: "1.5.24", path: path))
+        XCTAssertTrue(ready.isReady, "Installed counts as signed in until a turn reports otherwise")
+
+        let missing = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in .init(state: .missing, path: nil, hint: .notInstalled, detail: nil) },
+            version: { _, _ in XCTFail("Nothing to probe"); return nil })
+        XCTAssertFalse(missing.isInstalled)
+        XCTAssertNotNil(missing.unavailableReason)
+
+        let silent = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in found }, version: { _, _ in nil })
+        XCTAssertFalse(silent.isInstalled)
+        XCTAssertEqual(silent.resolvedPath, path)
+        XCTAssertTrue(silent.unavailableReason?.contains("agy --version") == true)
+
+        var lock: ProviderSetupLock? = try XCTUnwrap(store.acquire(provider: .antigravity))
+        let busy = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: nil, store: store,
+            discover: { _, _ in XCTFail("A running setup is reported without probing"); return found },
+            version: { _, _ in nil })
+        XCTAssertTrue(busy.setupInProgress)
+        withExtendedLifetime(lock) {}
+        lock = nil
+
+        // End to end through the default helpers, against a stand-in executable.
+        let cli = directory.appendingPathComponent("agy")
+        try "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.5.24; else exit 9; fi\n".write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let live = await ProviderSetupModel.versionOnlyAvailability(provider: .antigravity, override: cli.path, store: store)
+        XCTAssertEqual(live.version, "1.5.24")
+        XCTAssertEqual(live.resolvedPath, cli.path)
+        XCTAssertTrue(live.isReady)
+    }
+
     @MainActor
     private func waitUntilIdle(_ model: ProviderSetupModel) async throws {
         for _ in 0..<500 {
