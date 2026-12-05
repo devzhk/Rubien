@@ -957,5 +957,21 @@ Breaking — CLI & MCP
                 type="application/octet-stream"
             />
         </item>
+        <item>
+            <title>Rubien 0.9.1</title>
+            <description sparkle:format="plain-text"><![CDATA[• Set up assistant is simpler. It shows only the assistant you chose, with its logo and two steps, Install and Sign in, each with one button. File paths, Terminal commands and installer details are still in Settings → Assistant.
+• If the copy of an assistant you chose in Settings was moved or deleted, Find again looks for it in the usual places instead of leaving you stuck.
+• The notice above the Assistant's message box is now one line, such as "Sign in to Codex to start chatting".]]></description>
+            <pubDate>Sat, 05 Dec 2026 16:40:38 +0000</pubDate>
+            <sparkle:version>64</sparkle:version>
+            <sparkle:shortVersionString>0.9.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.4</sparkle:minimumSystemVersion>
+            <enclosure
+                url="https://github.com/devzhk/Rubien/releases/download/v0.9.1/Rubien-0.9.1.dmg"
+                sparkle:edSignature="REBPwImdbpeEoX2aPQpr5i3GfSim5ZrcK2YfLuvqT7ztwmwwvBUGNoBDI/BLWJLSamS/bPrP7MEvtHHhPOqqCw=="
+                length="19648485"
+                type="application/octet-stream"
+            />
+        </item>
     </channel>
 </rss>
