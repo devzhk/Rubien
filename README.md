@@ -10,10 +10,10 @@ Rubien is a local research library with native readers for papers, books, and we
 
 - [Download Rubien](https://github.com/devzhk/Rubien/releases/latest).
   - Requires macOS 14.4+ and Apple Silicon; macOS 26.0 or later is recommended.
-  - Requires Codex CLI or Claude Code CLI to drive the in-library assistant.
+  - Requires Codex CLI, Claude Code CLI, or Antigravity CLI to drive the in-library assistant.
 - [Demo video](https://youtu.be/XW-xJaE8-8M)
 - Quick start:
-  1. Install either Codex CLI or Claude Code and sign in.
+  1. Install Codex CLI, Claude Code, or Antigravity CLI and sign in.
   2. Download the latest Rubien DMG and drag Rubien to Applications.
   3. Open Rubien and confirm your CLI under Settings → Assistant.
   4. Start a conversation from Home or beside an open document.
