@@ -157,26 +157,4 @@ struct ProviderSetupCard: View {
         setOverride(url.path)
     }
 }
-
-struct AssistantSetupView: View {
-    @Environment(\.dismiss) private var dismiss
-    private let providers = AgentProviderKind.managedInstallationProviders
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Set up your assistant").font(.title2.bold())
-            Text("Choose Codex, Claude Code, or Antigravity. You can keep using your library without setting up an assistant.")
-                .foregroundStyle(.secondary)
-            ScrollView {
-                VStack(spacing: 16) {
-                    ForEach(Array(providers.enumerated()), id: \.element) { index, provider in
-                        if index > 0 { Divider() }
-                        ProviderSetupCard(model: .shared(provider))
-                    }
-                }
-            }
-            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
-        }.padding(24).frame(width: 580, height: 600)
-    }
-}
 #endif

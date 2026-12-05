@@ -241,7 +241,7 @@ struct ChatSurfaceView: View {
         .task { await session.recheckAvailability() }
         .sheet(isPresented: $showingProviderSetup, onDismiss: {
             Task { await session.recheckAvailability() }
-        }) { AssistantSetupView() }
+        }) { AssistantSetupView(provider: session.providerKind) }
         // Antigravity's signed-out state is learned from turns and sign-ins
         // (`AntigravityAuthState`); recheck so the setup block follows it.
         .onReceive(NotificationCenter.default.publisher(for: AntigravityAuthState.didChangeNotification)
@@ -807,71 +807,28 @@ struct ChatSurfaceView: View {
 
     // MARK: Setup state (§4.5)
 
-    private struct AssistantSetupCopy {
-        var title: String
-        var detail: String
+    /// The one-line setup notice for the composer's provider, or nil when it is
+    /// ready. A probe still in flight (`nil`) shows nothing: send is allowed
+    /// optimistically, so the normal quick-start suggestions stay up.
+    private var assistantSetupCopy: String? {
+        guard let availability = session.availability else { return nil }
+        return AssistantSetupPresentation.sidebarNotice(provider: session.providerKind, availability: availability)
     }
 
-    private var assistantSetupCopy: AssistantSetupCopy? {
-        // Probe still in flight (`nil`): send is allowed optimistically, so show the
-        // normal quick-start suggestions rather than a "checking" gate. Only a KNOWN
-        // not-ready state surfaces the setup card below.
-        guard let availability = session.availability, !availability.isReady else { return nil }
-        if availability.setupInProgress {
-            return AssistantSetupCopy(title: "Assistant setup is running.",
-                detail: availability.unavailableReason ?? "Open assistant setup to view progress.")
-        }
-        switch (session.providerKind, availability.isInstalled, availability.isAuthenticated) {
-        case (.claude, false, _):
-            return AssistantSetupCopy(
-                title: "Claude Code CLI wasn’t found.",
-                detail: "Install Claude Code or set the binary path in Settings → Assistant, then recheck.")
-        case (.claude, true, false):
-            return AssistantSetupCopy(
-                title: "Claude Code is installed but not signed in.",
-                detail: "Sign in from assistant setup, or run claude auth login in Terminal and recheck.")
-        case (.codex, false, _):
-            return AssistantSetupCopy(
-                title: "Codex CLI wasn’t found.",
-                detail: "Install Codex or set the binary path in Settings → Assistant, then recheck.")
-        case (.codex, true, false):
-            return AssistantSetupCopy(
-                title: "Codex is installed but not signed in.",
-                detail: "Sign in from assistant setup, or run codex login in Terminal and recheck.")
-        case (.antigravity, false, _):
-            return AssistantSetupCopy(
-                title: "Antigravity CLI wasn’t found.",
-                detail: "Install Antigravity from assistant setup or set the binary path in Settings → Assistant, then recheck.")
-        case (.antigravity, true, false):
-            return AssistantSetupCopy(
-                title: "Antigravity is installed but not signed in.",
-                detail: "Sign in from assistant setup, or run agy in Terminal, choose Sign in with Google, then recheck.")
-        default:
-            return AssistantSetupCopy(
-                title: "\(session.providerKind.displayName) is unavailable.",
-                detail: availability.unavailableReason ?? "Check Settings → Assistant, then recheck.")
-        }
-    }
-
-    private func assistantSetupBlock(_ copy: AssistantSetupCopy) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.orange)
-                Text(copy.title)
+    private func assistantSetupBlock(_ notice: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ProviderMarkIcon(provider: session.providerKind, size: 16)
+                Text(notice)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Color.primary.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text(copy.detail)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            // Setup is the way forward (install, sign in, pick a provider), so it
-            // carries the accent; Recheck is the secondary path after Terminal work.
+            // Setup is the way forward (install, sign in), so it carries the
+            // accent; Check again is the secondary path after Terminal work.
             HStack(spacing: 6) {
                 Button { showingProviderSetup = true } label: {
-                    Text("Set up assistant…")
+                    Text("Set up \(session.providerKind.setupName)…")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
@@ -879,8 +836,8 @@ struct ChatSurfaceView: View {
                         .background(Capsule(style: .continuous).fill(Color.accentColor))
                 }
                 .buttonStyle(.plain)
-                Button("Recheck") {
-                    // An explicit Recheck after signing in through Terminal: Antigravity
+                Button("Check again") {
+                    // An explicit check after signing in through Terminal: Antigravity
                     // learns sign-outs only from turns, so clear that state first.
                     if session.providerKind == .antigravity { AntigravityAuthState.standard.markSignedIn() }
                     Task { await session.recheckAvailability() }
