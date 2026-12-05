@@ -3,9 +3,6 @@ import Foundation
 import RubienCore
 
 enum AssistantProviderFactory {
-    static let antigravityUnavailableReason =
-        "Antigravity is not available in this version of Rubien."
-
     static func make(
         _ kind: AgentProviderKind,
         contentChannel: MCPContentChannel?,
@@ -24,43 +21,12 @@ enum AssistantProviderFactory {
                 shareAppServer: shareCodexAppServer
             )
         case .antigravity:
-            if kind.isEnabled {
-                AntigravityProvider(
-                    executableOverride: kind.binaryPathOverride,
-                    contentChannel: contentChannel
-                )
-            } else {
-                // Hidden behind its preference gate until setup and update support
-                // land (Phase 3). A stand-in that reports itself unavailable keeps
-                // every path (switch, History adoption, scheduled runs) on the
-                // normal "provider unavailable" route, never on another backend.
-                UnavailableAgentProvider(kind: kind, reason: antigravityUnavailableReason)
-            }
+            AntigravityProvider(
+                executableOverride: kind.binaryPathOverride,
+                contentChannel: contentChannel
+            )
         }
     }
-}
-
-/// A backend this build cannot run. It reports `notFound` availability (so the
-/// conversation shows its unavailable state and send stays gated) and fails any
-/// turn that still reaches it with `AgentProviderError.providerUnavailable`.
-final class UnavailableAgentProvider: AgentProvider {
-    let kind: AgentProviderKind
-    let reason: String
-
-    init(kind: AgentProviderKind, reason: String) {
-        self.kind = kind
-        self.reason = reason
-    }
-
-    func isAvailable() async -> AgentAvailability { .notFound(reason: reason) }
-
-    func send(turn: AgentTurnRequest) -> AsyncThrowingStream<AgentEvent, Error> {
-        let error = AgentProviderError.providerUnavailable(reason)
-        return AsyncThrowingStream { $0.finish(throwing: error) }
-    }
-
-    func respondToApproval(id: String, _ decision: ApprovalDecision) {}
-    func cancel() {}
 }
 
 // MARK: - Production reader-session factory (Phase 2c)

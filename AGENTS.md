@@ -2,7 +2,7 @@
 
 ## Overview
 
-Rubien is a native macOS agentic research library and reference manager (SwiftUI, macOS 14+) for papers, books, and web sources. Its in-library Assistant works through Claude Code or Codex. A companion `rubien-cli` also runs on Linux: two front doors over one SQLite library.
+Rubien is a native macOS agentic research library and reference manager (SwiftUI, macOS 14+) for papers, books, and web sources. Its in-library Assistant works through Claude Code, Codex, or Antigravity. A companion `rubien-cli` also runs on Linux: two front doors over one SQLite library.
 
 ## Build and dependencies
 

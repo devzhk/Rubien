@@ -1106,8 +1106,7 @@ rubien-cli jobs delete <job-id>
 `--weekdays` accepts comma-separated weekday names (`mon` through `sun`) or
 `daily`, `weekdays`, and `weekends`. `--time` is a local 24-hour wall-clock time
 in `HH:mm` form. Providers are `claude`, `codex`, and `antigravity`; any other
-value is `Invalid provider '<value>'. Use claude, codex, or antigravity.` The CLI
-accepts `antigravity` even while the app keeps that provider hidden; a run
+value is `Invalid provider '<value>'. Use claude, codex, or antigravity.` A run
 whose provider the app cannot start ends `failed` with `providerUnavailable`.
 Antigravity jobs always have web search on (their `webAccess` value is stored
 but not applied). An Antigravity run fails closed with `launchFailed` if

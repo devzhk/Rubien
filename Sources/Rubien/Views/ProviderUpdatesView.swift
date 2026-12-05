@@ -192,16 +192,13 @@ struct ProviderUpdateInstructions: View {
 /// An overlay leaves the window's toolbar and sidebar layout untouched.
 struct ProviderUpdateNotices: View {
     @ObservedObject private var codex = ProviderUpdateModel.codex
-    /// Observed so that turning Antigravity's gate off hides its notice at once;
-    /// `managedInstallationProviders` reads the same preference.
-    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey) private var antigravityEnabled = false
 
     var body: some View {
         VStack(alignment: .center, spacing: 10) {
             if showsVisualPreview {
                 ProviderUpdateNotice(model: codex, visualPreview: true)
             } else {
-                ForEach(AgentProviderKind.managedInstallationProviders(antigravityEnabled: antigravityEnabled), id: \.self) {
+                ForEach(AgentProviderKind.managedInstallationProviders, id: \.self) {
                     ProviderUpdateNotice(model: .shared($0))
                 }
             }

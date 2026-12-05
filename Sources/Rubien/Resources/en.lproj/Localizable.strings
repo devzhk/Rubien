@@ -203,7 +203,7 @@
 "Clear Assistant Conversations" = "Clear Assistant Conversations";
 "Conversation Storage" = "Conversation Storage";
 "Rubien saves normalized local transcripts so Home, reader, and scheduled-run History can open without starting the provider." = "Rubien saves normalized local transcripts so Home, reader, and scheduled-run History can open without starting the provider.";
-"This deletes idle local Assistant transcripts and their managed attachments. It does not delete AI session statistics or conversations in Claude Code or Codex Provider History." = "This deletes idle local Assistant transcripts and their managed attachments. It does not delete AI session statistics or conversations in Claude Code or Codex Provider History.";
+"This deletes idle local Assistant transcripts and their managed attachments. It does not delete AI session statistics or conversations in Claude Code, Codex, or Antigravity Provider History." = "This deletes idle local Assistant transcripts and their managed attachments. It does not delete AI session statistics or conversations in Claude Code, Codex, or Antigravity Provider History.";
 "Clearing conversations…" = "Clearing conversations…";
 "Assistant execution is owned by another Rubien process." = "Assistant execution is owned by another Rubien process.";
 "Cleared %d local Assistant conversations." = "Cleared %d local Assistant conversations.";

@@ -160,19 +160,12 @@ struct ProviderSetupCard: View {
 
 struct AssistantSetupView: View {
     @Environment(\.dismiss) private var dismiss
-    /// Observed so the hidden gate shows or hides Antigravity's card at once.
-    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey) private var antigravityEnabled = false
-
-    private var providers: [AgentProviderKind] {
-        AgentProviderKind.managedInstallationProviders(antigravityEnabled: antigravityEnabled)
-    }
+    private let providers = AgentProviderKind.managedInstallationProviders
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Set up your assistant").font(.title2.bold())
-            Text(antigravityEnabled
-                 ? "Choose Codex, Claude Code, or Antigravity. You can keep using your library without setting up an assistant."
-                 : "Choose Codex or Claude Code. You can keep using your library without setting up an assistant.")
+            Text("Choose Codex, Claude Code, or Antigravity. You can keep using your library without setting up an assistant.")
                 .foregroundStyle(.secondary)
             ScrollView {
                 VStack(spacing: 16) {

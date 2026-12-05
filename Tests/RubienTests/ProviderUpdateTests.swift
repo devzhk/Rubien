@@ -470,23 +470,12 @@ final class ProviderUpdateTests: XCTestCase {
         XCTAssertTrue(claudeProcedure.contains("\n/bin/bash "), "Claude's script runs with no added environment")
     }
 
-    /// Release checks, Update now, scheduled checks, notices, and quit-time cleanup
-    /// all iterate `managedInstallationProviders`: Antigravity is in it only while
-    /// its hidden gate is on.
-    @MainActor
-    func testAntigravityIsManagedOnlyWhileItsGateIsOn() {
-        XCTAssertEqual(AgentProviderKind.managedInstallationProviders(antigravityEnabled: false), [.codex, .claude])
-        XCTAssertEqual(AgentProviderKind.managedInstallationProviders(antigravityEnabled: true), [.codex, .claude, .antigravity])
-        let defaults = UserDefaults.standard
-        let key = RubienPreferences.assistantAntigravityEnabledKey
-        let saved = defaults.object(forKey: key)
-        defer { if let saved { defaults.set(saved, forKey: key) } else { defaults.removeObject(forKey: key) } }
-        defaults.removeObject(forKey: key)
-        XCTAssertEqual(AgentProviderKind.managedInstallationProviders, [.codex, .claude], "Default off: nothing is managed")
-        defaults.set(false, forKey: key)
-        XCTAssertFalse(AgentProviderKind.managedInstallationProviders.contains(.antigravity))
-        defaults.set(true, forKey: key)
+    /// Release checks, Update now, scheduled checks, notices, quit-time cleanup,
+    /// and the setup sheet all iterate `managedInstallationProviders`, so every
+    /// provider must be in it, in setup order.
+    func testEveryProviderIsManaged() {
         XCTAssertEqual(AgentProviderKind.managedInstallationProviders, [.codex, .claude, .antigravity])
+        XCTAssertEqual(Set(AgentProviderKind.managedInstallationProviders), Set(AgentProviderKind.allCases))
     }
 
     @MainActor
@@ -564,27 +553,11 @@ final class ProviderUpdateTests: XCTestCase {
         XCTAssertEqual(store.read(provider: .antigravity, action: .login)?.succeeded, true)
     }
 
-    /// The factory never hands Antigravity another backend's runtime: it gets a
-    /// stand-in that reports itself unavailable and fails any turn.
-    func testFactoryGivesAntigravityAnUnavailableProvider() async throws {
+    /// The factory never hands Antigravity another backend's runtime.
+    func testFactoryGivesAntigravityItsOwnRuntime() {
         let provider = AssistantProviderFactory.make(.antigravity, contentChannel: nil)
         XCTAssertEqual(provider.kind, .antigravity)
-        XCTAssertTrue(provider is UnavailableAgentProvider)
-        let availability = await provider.isAvailable()
-        XCTAssertFalse(availability.isInstalled)
-        XCTAssertFalse(availability.isReady)
-        XCTAssertEqual(availability.unavailableReason, AssistantProviderFactory.antigravityUnavailableReason)
-        var events = 0
-        do {
-            for try await _ in provider.send(turn: AgentTurnRequest(workspaceURL: directory, prompt: "hi")) { events += 1 }
-            XCTFail("An unavailable provider must not complete a turn")
-        } catch {
-            XCTAssertEqual(error as? AgentProviderError,
-                           .providerUnavailable(AssistantProviderFactory.antigravityUnavailableReason))
-        }
-        XCTAssertEqual(events, 0)
-        let catalog = await provider.availableModels()
-        XCTAssertNil(catalog)
+        XCTAssertTrue(provider is AntigravityProvider)
     }
 
     @MainActor

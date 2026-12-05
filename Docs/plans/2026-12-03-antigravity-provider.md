@@ -237,7 +237,7 @@ Implement:
 3. Sign-in: ACP `authenticate` with `oauth-personal`, which opens the browser itself (Phase 0 item 8, from static checks). Verify it live with a fake `HOME`, which is signed out; the user completes the browser step. Keep a Terminal fallback (run `agy` and choose Google sign-in) plus Recheck.
 4. Updates per decision 7: installed version, "Updates managed by Antigravity", release notice, and Update now, matching the Claude and Codex cards.
 5. Provider picker, Settings defaults, and model/effort menus fed by the descriptor and catalog; hide the web, user-tools, and sandbox controls for Antigravity.
-6. Remove the hidden preference gate once the smoke matrix passes.
+6. Remove the hidden preference gate once the smoke matrix passes. Done 2026-12-04, after the live sign-in check: the `assistant.antigravity.enabled` preference, `isEnabled`, the picker and installation filters, and the factory's unavailable stand-in are gone, so Antigravity appears everywhere Claude and Codex do.
 
 Checkpoint: UI checks in a preview build (`scripts/preview-app.sh`) covering setup states, picker, and a full chat.
 

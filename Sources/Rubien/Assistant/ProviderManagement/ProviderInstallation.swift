@@ -22,17 +22,9 @@ struct ProviderNativeInstaller: Equatable, Sendable {
 /// provider's facts. Antigravity has no sign-in route here yet (nil): its sign-in
 /// goes through ACP in a later phase.
 extension AgentProviderKind {
-    /// The providers whose installations Rubien manages: release checks, Update
-    /// now, scheduled update checks, notices, and quit-time cleanup. Antigravity
-    /// joins only while its hidden gate is on, so Rubien never checks releases or
-    /// shows update notices for a provider the user cannot see.
-    static var managedInstallationProviders: [AgentProviderKind] {
-        managedInstallationProviders(antigravityEnabled: AgentProviderKind.antigravity.isEnabled)
-    }
-
-    static func managedInstallationProviders(antigravityEnabled: Bool) -> [AgentProviderKind] {
-        [.codex, .claude] + (antigravityEnabled ? [.antigravity] : [])
-    }
+    /// The providers whose installations Rubien manages, in setup order: release
+    /// checks, Update now, scheduled update checks, notices, and quit-time cleanup.
+    static let managedInstallationProviders: [AgentProviderKind] = [.codex, .claude, .antigravity]
 
     var setupName: String {
         switch self {
