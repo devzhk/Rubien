@@ -105,31 +105,22 @@ final class AssistantModelOptionsTests: XCTestCase {
         XCTAssertNil(AgentProviderKind(AssistantProvider.unknown("future")))
     }
 
-    /// The hidden gate keeps Antigravity out of pickers and from becoming the
-    /// default backend while it is off (the default).
-    func testAntigravityGateHidesItFromPickersAndDefaults() {
+    /// Every backend can be the stored default; an unknown or missing value
+    /// reads as Claude.
+    func testStoredDefaultBackendIsHonoredForEveryProvider() {
         let defaults = UserDefaults.standard
-        let keys = [RubienPreferences.assistantAntigravityEnabledKey, RubienPreferences.assistantProviderKey]
-        let saved = keys.map { defaults.object(forKey: $0) }
-        defer {
-            for (key, value) in zip(keys, saved) {
-                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
-            }
+        let key = RubienPreferences.assistantProviderKey
+        let saved = defaults.object(forKey: key)
+        defer { if let saved { defaults.set(saved, forKey: key) } else { defaults.removeObject(forKey: key) } }
+
+        for kind in AgentProviderKind.allCases {
+            RubienPreferences.assistantProvider = kind
+            XCTAssertEqual(RubienPreferences.assistantProvider, kind)
         }
-
-        defaults.removeObject(forKey: RubienPreferences.assistantAntigravityEnabledKey)
-        XCTAssertFalse(RubienPreferences.assistantAntigravityEnabled)
-        XCTAssertFalse(AgentProviderKind.antigravity.isEnabled)
-        XCTAssertEqual(AgentProviderKind.enabledCases, [.claude, .codex])
-        defaults.set("antigravity", forKey: RubienPreferences.assistantProviderKey)
+        defaults.set("future", forKey: key)
         XCTAssertEqual(RubienPreferences.assistantProvider, .claude)
-        defaults.set("codex", forKey: RubienPreferences.assistantProviderKey)
-        XCTAssertEqual(RubienPreferences.assistantProvider, .codex)
-
-        RubienPreferences.assistantAntigravityEnabled = true
-        XCTAssertEqual(AgentProviderKind.enabledCases, [.claude, .codex, .antigravity])
-        RubienPreferences.assistantProvider = .antigravity
-        XCTAssertEqual(RubienPreferences.assistantProvider, .antigravity)
+        defaults.removeObject(forKey: key)
+        XCTAssertEqual(RubienPreferences.assistantProvider, .claude)
     }
 
     // MARK: Shared picker row builders (sidebar + Settings consume the same logic)
@@ -240,20 +231,6 @@ final class AssistantModelOptionsTests: XCTestCase {
             models: [neon], pinned: "gemini-4-carbon", runtimeName: "Antigravity")
         XCTAssertEqual(learned.map(\.value), ["gemini-4-neon", "gemini-4-carbon"])
         XCTAssertEqual(learned.last?.label, "gemini-4-carbon — not offered by Antigravity")
-    }
-
-    /// Pickers list Antigravity only while its gate is on, but keep a hidden
-    /// backend that is already selected so the selection always has a row.
-    func testPickerChoicesFollowTheGateAndKeepTheCurrentBackend() {
-        XCTAssertEqual(AgentProviderKind.enabledCases(antigravityEnabled: false), [.claude, .codex])
-        XCTAssertEqual(AgentProviderKind.enabledCases(antigravityEnabled: true), [.claude, .codex, .antigravity])
-        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: false, keeping: .codex), [.claude, .codex])
-        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: false, keeping: .antigravity),
-                       [.claude, .codex, .antigravity])
-        XCTAssertEqual(AgentProviderKind.pickerChoices(antigravityEnabled: true, keeping: .claude),
-                       [.claude, .codex, .antigravity])
-        XCTAssertEqual(AgentProviderKind.managedInstallationProviders(antigravityEnabled: true),
-                       [.codex, .claude, .antigravity], "Setup lists every enabled provider")
     }
 
     /// Antigravity hides the web, user-tools, and sandbox controls.

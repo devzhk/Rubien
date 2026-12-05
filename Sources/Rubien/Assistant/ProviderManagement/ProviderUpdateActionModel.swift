@@ -16,8 +16,7 @@ final class ProviderUpdateActionModel: ObservableObject {
     static let codex = ProviderUpdateActionModel(provider: .codex)
     static let claude = ProviderUpdateActionModel(provider: .claude)
     /// Antigravity's own model: a verified `~/.local/bin/agy` gets the native
-    /// `agy update` plan. Callers reach it through `managedInstallationProviders`,
-    /// so it stays idle while Antigravity's gate is off.
+    /// `agy update` plan.
     static let antigravity = ProviderUpdateActionModel(provider: .antigravity)
     static func shared(_ provider: AgentProviderKind) -> ProviderUpdateActionModel {
         switch provider {

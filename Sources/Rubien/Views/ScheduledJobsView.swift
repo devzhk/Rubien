@@ -793,14 +793,7 @@ private struct ScheduledJobEditor: View {
             ensureEffortIsSupported()
         }
         .task(id: provider) {
-            guard ScheduledJobEditorOptions.loadsDiscoveredCatalog(
-                provider: provider, isEnabled: { $0.isEnabled })
-            else {
-                // A hidden provider (Antigravity behind its gate) never starts
-                // `agy`: the saved or default model is used.
-                if provider == .antigravity { catalogLoaded = true }
-                return
-            }
+            guard ScheduledJobEditorOptions.loadsDiscoveredCatalog(provider: provider) else { return }
             await loadDiscoveredCatalog()
         }
         .task(id: notifyOnCompletion) {
@@ -1000,28 +993,15 @@ private struct ScheduledJobEditor: View {
 }
 
 enum ScheduledJobEditorOptions {
-    /// The providers the editor offers: schedulable, and enabled in this app
-    /// (Antigravity only while its hidden gate is on).
+    /// The providers the editor offers: schedulable ones this app can run.
     static var offeredProviders: [ScheduledJobProvider] {
-        offeredProviders(isEnabled: { $0.isEnabled })
+        ScheduledJobProvider.schedulableCases.filter { $0.agentProviderKind != nil }
     }
 
-    static func offeredProviders(isEnabled: (AgentProviderKind) -> Bool) -> [ScheduledJobProvider] {
-        ScheduledJobProvider.schedulableCases.filter { provider in
-            provider.agentProviderKind.map(isEnabled) ?? false
-        }
-    }
-
-    /// Whether the editor loads a discovered model catalog for `provider`. A
-    /// job may name Antigravity while its hidden gate is off (the CLI and the
-    /// scheduling tool accept it), and loading its catalog would start `agy`.
-    static func loadsDiscoveredCatalog(
-        provider: ScheduledJobProvider,
-        isEnabled: (AgentProviderKind) -> Bool
-    ) -> Bool {
+    /// Whether the editor loads a discovered model catalog for `provider`.
+    static func loadsDiscoveredCatalog(provider: ScheduledJobProvider) -> Bool {
         switch provider {
-        case .codex: true
-        case .antigravity: isEnabled(.antigravity)
+        case .codex, .antigravity: true
         case .claude, .unknown: false
         }
     }

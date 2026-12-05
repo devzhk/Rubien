@@ -39,9 +39,6 @@ struct RubienSettingsView: View {
     /// (`AntigravityModelCatalog`); empty before the first one.
     @State private var antigravityCatalogModels: [AgentModelInfo] = []
     @State private var antigravityCatalogLoadGeneration = 0
-    /// Observed so the provider picker follows Antigravity's hidden gate at once.
-    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey)
-    private var antigravityEnabled = false
     @State private var defaultCodexSandbox: CodexSandbox = .readOnly
     @State private var defaultWebAccess = true
     @State private var defaultAutoApprove = false
@@ -593,7 +590,7 @@ struct RubienSettingsView: View {
             Button(String(localized: "Cancel", bundle: .module), role: .cancel) {}
         } message: {
             Text(String(
-                localized: "This deletes idle local Assistant transcripts and their managed attachments. It does not delete AI session statistics or conversations in Claude Code or Codex Provider History.",
+                localized: "This deletes idle local Assistant transcripts and their managed attachments. It does not delete AI session statistics or conversations in Claude Code, Codex, or Antigravity Provider History.",
                 bundle: .module
             ))
         }
@@ -794,7 +791,7 @@ struct RubienSettingsView: View {
     private var assistantConnectionSection: some View {
         Section {
             Picker(selection: $defaultProvider) {
-                ForEach(settingsProviderChoices, id: \.self) { kind in
+                ForEach(AgentProviderKind.allCases, id: \.self) { kind in
                     Text(settingsProviderLabel(kind)).tag(kind)
                 }
             } label: {
@@ -828,12 +825,6 @@ struct RubienSettingsView: View {
                 Text(String(localized: "Rubien uses your Antigravity Google sign-in. Its Antigravity conversations, settings, and MCP servers stay in Rubien’s own folder, separate from ~/.gemini.", bundle: .module))
             }
         }
-    }
-
-    /// Enabled backends (a gated one is absent), plus the stored default if it is
-    /// hidden, so the Picker always has a matching selection.
-    private var settingsProviderChoices: [AgentProviderKind] {
-        AgentProviderKind.pickerChoices(antigravityEnabled: antigravityEnabled, keeping: defaultProvider)
     }
 
     private func settingsProviderLabel(_ kind: AgentProviderKind) -> String {

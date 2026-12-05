@@ -60,11 +60,8 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
         XCTAssertTrue(efforts.last?.label.contains("not offered") == true)
     }
 
-    func testAntigravityIsOfferedOnlyWhileItsGateIsOnAndHidesTheWebToggle() {
-        XCTAssertEqual(ScheduledJobEditorOptions.offeredProviders(isEnabled: { $0 != .antigravity }),
-                       [.claude, .codex])
-        XCTAssertEqual(ScheduledJobEditorOptions.offeredProviders(isEnabled: { _ in true }),
-                       [.claude, .codex, .antigravity])
+    func testEveryProviderIsOfferedAndAntigravityHidesTheWebToggle() {
+        XCTAssertEqual(ScheduledJobEditorOptions.offeredProviders, [.claude, .codex, .antigravity])
         XCTAssertTrue(ScheduledJobEditorOptions.showsWebSearchToggle(provider: .claude))
         XCTAssertTrue(ScheduledJobEditorOptions.showsWebSearchToggle(provider: .codex))
         XCTAssertFalse(ScheduledJobEditorOptions.showsWebSearchToggle(provider: .antigravity))
@@ -180,14 +177,11 @@ final class ScheduledJobEditorOptionsTests: XCTestCase {
         XCTAssertEqual(rows.first?.label, "Codex default")
     }
 
-    /// A job can name Antigravity while its gate is off (CLI, scheduling tool);
-    /// opening it must not start `agy` to load a catalog.
-    func testDiscoveredCatalogLoadsOnlyForCodexAndAnEnabledAntigravity() {
-        XCTAssertTrue(ScheduledJobEditorOptions.loadsDiscoveredCatalog(provider: .codex, isEnabled: { _ in false }))
-        XCTAssertFalse(ScheduledJobEditorOptions.loadsDiscoveredCatalog(
-            provider: .antigravity, isEnabled: { $0 != .antigravity }))
-        XCTAssertTrue(ScheduledJobEditorOptions.loadsDiscoveredCatalog(provider: .antigravity, isEnabled: { _ in true }))
-        XCTAssertFalse(ScheduledJobEditorOptions.loadsDiscoveredCatalog(provider: .claude, isEnabled: { _ in true }))
+    /// Codex and Antigravity discover their models; Claude's list is built in.
+    func testDiscoveredCatalogLoadsOnlyForCodexAndAntigravity() {
+        XCTAssertTrue(ScheduledJobEditorOptions.loadsDiscoveredCatalog(provider: .codex))
+        XCTAssertTrue(ScheduledJobEditorOptions.loadsDiscoveredCatalog(provider: .antigravity))
+        XCTAssertFalse(ScheduledJobEditorOptions.loadsDiscoveredCatalog(provider: .claude))
     }
 
     /// Switching a job to Codex keeps the pre-Antigravity fallback: the first

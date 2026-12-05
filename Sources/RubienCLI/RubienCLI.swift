@@ -1972,10 +1972,9 @@ func parseAssistantProvider(_ raw: String) throws -> AssistantProvider {
 }
 
 /// A provider that can run scheduled jobs. Every recognized provider is
-/// accepted, Antigravity included while the app still hides it: the app's
-/// runner reports a provider it cannot run as unavailable when the job runs.
-/// A recognized provider that cannot run scheduled jobs gets its own error
-/// rather than "invalid".
+/// accepted; the app's runner reports a provider it cannot start as
+/// unavailable when the job runs. A recognized provider that cannot run
+/// scheduled jobs gets its own error rather than "invalid".
 func parseScheduledProvider(_ raw: String) throws -> ScheduledJobProvider {
     let provider = ScheduledJobProvider(rawValue: raw.lowercased())
     guard provider.isSupported else {

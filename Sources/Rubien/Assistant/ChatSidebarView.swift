@@ -181,9 +181,6 @@ struct ChatSurfaceView: View {
     /// Settings → Assistant → Text size; the composer types at this size.
     @AppStorage(RubienPreferences.assistantChatTextSizeKey)
     private var chatTextSize = AssistantChatTextSize.defaultPointSize
-    /// Observed so the backend picker follows Antigravity's hidden gate at once.
-    @AppStorage(RubienPreferences.assistantAntigravityEnabledKey)
-    private var antigravityEnabled = false
     @Environment(\.colorScheme) private var colorScheme
 
     // The surface's modifiers are split across `layout`, `sessionObservingLayout`
@@ -1538,7 +1535,7 @@ struct ChatSurfaceView: View {
             Picker("Backend", selection: Binding(
                 get: { session.providerKind },
                 set: { session.switchProvider(to: $0) })) {
-                ForEach(providerChoices, id: \.self) { kind in
+                ForEach(AgentProviderKind.allCases, id: \.self) { kind in
                     Text(kind.setupName).tag(kind)
                 }
             }
@@ -1563,12 +1560,6 @@ struct ChatSurfaceView: View {
         .onHover { providerMenuHovered = $0 }
         .animation(.easeOut(duration: 0.12), value: providerMenuHovered)
         .help("Backend for this conversation — switching starts a new conversation on the other runtime")
-    }
-
-    /// The enabled backends (a gated one is absent), plus the conversation's own
-    /// backend if it is hidden, so the picker always has a matching selection.
-    private var providerChoices: [AgentProviderKind] {
-        AgentProviderKind.pickerChoices(antigravityEnabled: antigravityEnabled, keeping: session.providerKind)
     }
 
     private func providerPickerText(_ density: ControlRowDensity) -> Text {
