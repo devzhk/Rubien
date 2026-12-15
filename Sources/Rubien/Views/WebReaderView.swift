@@ -223,6 +223,18 @@ enum WebReaderMathRendering {
       return match ? match[1] : null;
     }
 
+    // Defuddle 0.19+ flattens a one-row numbered table into
+    // <mrow>…<mspace width="2em"/><mtext>(n)</mtext></mrow>. Returns that row,
+    // its spacer and its label, or null for any other shape.
+    function rubienFlattenedEquationLabel(mathEl) {
+      let top = mathEl && mathEl.firstElementChild;
+      if (rubienNodeName(top) === 'semantics') top = top.firstElementChild;
+      const label = rubienNodeName(top) === 'mrow' ? top.lastElementChild : null;
+      const spacer = label && label.previousElementSibling;
+      if (rubienNodeName(spacer) !== 'mspace' || spacer.getAttribute('width') !== '2em') return null;
+      return { row: top, spacer: spacer, label: label };
+    }
+
     // The equation numbers the source page showed, per row of the numbered
     // table: the label text, or null for an unnumbered row. [] when nothing is
     // numbered; null when a label is there but cannot be read safely.
@@ -230,14 +242,9 @@ enum WebReaderMathRendering {
       if (!mathEl || typeof mathEl.querySelectorAll !== 'function') return [];
       const labeledRows = mathEl.querySelectorAll('mlabeledtr');
       if (labeledRows.length === 0) {
-        // Defuddle 0.19+ flattens a one-row numbered table into
-        // <mrow>…<mspace width="2em"/><mtext>(n)</mtext></mrow>.
-        let top = mathEl.firstElementChild;
-        if (rubienNodeName(top) === 'semantics') top = top.firstElementChild;
-        const label = rubienNodeName(top) === 'mrow' ? top.lastElementChild : null;
-        const spacer = label && label.previousElementSibling;
-        if (rubienNodeName(spacer) !== 'mspace' || spacer.getAttribute('width') !== '2em') return [];
-        const text = rubienEquationLabelText(label);
+        const flattened = rubienFlattenedEquationLabel(mathEl);
+        if (!flattened) return [];
+        const text = rubienEquationLabelText(flattened.label);
         return text === null ? null : [text];
       }
       const table = labeledRows[0].parentElement;
@@ -412,6 +419,171 @@ enum WebReaderMathRendering {
         '\\qquad\\text{s.t.}\\qquad'
       );
     }
+    """#
+
+    /// WebKit's MathML Core has no `<mlabeledtr>`, so it draws an equation
+    /// number as an ordinary first cell, in front of the equation. Display
+    /// math that stays native (no source TeX for KaTeX, as in Readability
+    /// fallback clips or LaTeX Defuddle rebuilt from MathML) gets its numbered
+    /// tables, and Defuddle's flattened one-row form, rebuilt as plain
+    /// `[spacer, cells…, label]` rows (mirrored for `side="left"`) that
+    /// `nativeEquationLabelStyleSheet` stretches across the column. The
+    /// numbers then sit at the margin, as on the source page and in KaTeX.
+    /// Math holding a highlight is left alone: moving a number reorders the
+    /// text the highlight was anchored to. `rubienBalanceEquationLabels`
+    /// measures the laid-out page, so only the reader runs it.
+    /// Needs the helpers in `latexPreprocessorFunctionJavaScript`.
+    static let nativeEquationLabelFunctionJavaScript = #"""
+    function rubienMathMLElement(doc, name, className) {
+      const element = doc.createElementNS('http://www.w3.org/1998/Math/MathML', name);
+      if (className) element.classList.add(className);
+      return element;
+    }
+
+    // Puts the flattened row back into a one-row numbered table, in place, so
+    // it is laid out like any other numbered table.
+    function rubienTableFromFlattenedLabel(flattened, doc) {
+      const table = rubienMathMLElement(doc, 'mtable');
+      table.setAttribute('displaystyle', 'true');
+      const row = rubienMathMLElement(doc, 'mlabeledtr');
+      const labelCell = rubienMathMLElement(doc, 'mtd');
+      const body = rubienMathMLElement(doc, 'mtd');
+      flattened.row.parentNode.replaceChild(table, flattened.row);
+      flattened.row.removeChild(flattened.spacer);
+      labelCell.appendChild(flattened.label);
+      while (flattened.row.firstChild) body.appendChild(flattened.row.firstChild);
+      row.appendChild(labelCell);
+      row.appendChild(body);
+      table.appendChild(row);
+      return table;
+    }
+
+    // Unnumbered rows get an empty label cell so the columns stay aligned.
+    // false, untouched, when a numbered row has no label cell.
+    function rubienPlaceTableLabels(table, doc) {
+      const rows = Array.from(table.children).filter(function (row) {
+        const name = rubienNodeName(row);
+        return name === 'mtr' || name === 'mlabeledtr';
+      });
+      const malformed = rows.some(function (row) {
+        return rubienNodeName(row) === 'mlabeledtr' && rubienNodeName(row.firstElementChild) !== 'mtd';
+      });
+      if (malformed) return false;
+      const left = /^left/.test(String(table.getAttribute('side') || ''));
+      for (const row of rows) {
+        let target = row;
+        let label;
+        if (rubienNodeName(row) === 'mlabeledtr') {
+          label = row.firstElementChild;
+          target = rubienMathMLElement(doc, 'mtr');
+          for (const attribute of Array.from(row.attributes)) {
+            target.setAttribute(attribute.name, attribute.value);
+          }
+          while (label.nextSibling) target.appendChild(label.nextSibling);
+          label.classList.add('rubien-equation-label');
+          table.replaceChild(target, row);
+        } else {
+          label = rubienMathMLElement(doc, 'mtd', 'rubien-equation-label');
+        }
+        const pad = rubienMathMLElement(doc, 'mtd', 'rubien-equation-label-pad');
+        target.insertBefore(left ? label : pad, target.firstChild);
+        target.appendChild(left ? pad : label);
+      }
+      table.classList.add('rubien-numbered-equations');
+      return true;
+    }
+
+    // The flattened form is only Defuddle's guess at a label, so text with
+    // spaces, such as `\qquad\text{(for all x)}`, stays where it is.
+    function rubienLooksLikeEquationNumber(label) {
+      const text = rubienEquationLabelText(label);
+      return text !== null && !/\s/.test(text);
+    }
+
+    // Returns the tables laid out, for rubienBalanceEquationLabels.
+    function rubienPlaceLabelsInMath(mathEl) {
+      const doc = mathEl.ownerDocument;
+      const tables = [];
+      for (const row of Array.from(mathEl.querySelectorAll('mlabeledtr'))) {
+        const table = row.parentElement;
+        if (rubienNodeName(table) === 'mtable' && tables.indexOf(table) < 0) tables.push(table);
+      }
+      if (tables.length === 0) {
+        const flattened = rubienFlattenedEquationLabel(mathEl);
+        if (!flattened || !rubienLooksLikeEquationNumber(flattened.label)) return [];
+        tables.push(rubienTableFromFlattenedLabel(flattened, doc));
+      }
+      return tables.filter(function (table) { return rubienPlaceTableLabels(table, doc); });
+    }
+
+    // Returns the numbered tables laid out.
+    function rubienPlaceNativeEquationLabels(root) {
+      let placed = [];
+      for (const mathEl of Array.from(root.querySelectorAll('math[display="block"]'))) {
+        // KaTeX's own visually hidden MathML copy.
+        if (mathEl.closest('.katex')) continue;
+        if (mathEl.querySelector('[data-annotation-id]')) continue;
+        try {
+          placed = placed.concat(rubienPlaceLabelsInMath(mathEl));
+        } catch (_) { /* this equation keeps its number where it was */ }
+      }
+      return placed;
+    }
+
+    // The table splits its spare width between the spacer and number columns
+    // in proportion to what is left after each one's content, so the number
+    // alone would push the equation off center. An empty <mspace> as wide as
+    // the widest number, in em so it follows the text size, evens them out
+    // without adding text that highlights would anchor to. Reads layout:
+    // every table is measured before any spacer is added.
+    function rubienBalanceEquationLabels(tables) {
+      const range = document.createRange();
+      const widths = tables.map(function (table) {
+        let widest = 0;
+        for (const label of table.querySelectorAll(':scope > mtr > mtd.rubien-equation-label')) {
+          const fontSize = parseFloat(getComputedStyle(label).fontSize);
+          range.selectNodeContents(label);
+          if (fontSize > 0) widest = Math.max(widest, range.getBoundingClientRect().width / fontSize);
+        }
+        return widest;
+      });
+      tables.forEach(function (table, index) {
+        const pad = widths[index] > 0 && table.querySelector(':scope > mtr > mtd.rubien-equation-label-pad');
+        if (!pad) return;
+        const spacer = rubienMathMLElement(document, 'mspace');
+        spacer.setAttribute('width', widths[index].toFixed(3) + 'em');
+        pad.appendChild(spacer);
+      });
+    }
+    """#
+
+    /// Layout for the tables `nativeEquationLabelFunctionJavaScript` builds.
+    /// WebKit ignores `width` on an `<mtable>` laid out as math, so the table
+    /// becomes a CSS table. The spacer and label cells take the spare width
+    /// in equal halves: the equation columns stay as tight as the page set
+    /// them, centered, and the number ends flush with the column like KaTeX's
+    /// tags. Only for a table directly under `<math>`: deeper down the
+    /// percentages have nothing to resolve against and the table balloons.
+    static let nativeEquationLabelStyleSheet = #"""
+            #article-content math[display="block"] > mtable.rubien-numbered-equations {
+              display: table;
+              width: 100%;
+            }
+
+            #article-content math[display="block"] > mtable.rubien-numbered-equations > mtr > mtd.rubien-equation-label,
+            #article-content math[display="block"] > mtable.rubien-numbered-equations > mtr > mtd.rubien-equation-label-pad {
+              width: 50%;
+              padding: 0;
+            }
+
+            #article-content mtable.rubien-numbered-equations > mtr > mtd.rubien-equation-label {
+              text-align: right;
+              white-space: nowrap;
+            }
+
+            #article-content mtable.rubien-numbered-equations[side^="left"] > mtr > mtd.rubien-equation-label {
+              text-align: left;
+            }
     """#
 
     /// Kept as a standalone snippet so the invalid-LaTeX fallback can be
@@ -1617,6 +1789,8 @@ final class WebReaderViewModel: ObservableObject {
 
             \(WebReaderCodeBlockCopy.styleSheet)
 
+            \(WebReaderMathRendering.nativeEquationLabelStyleSheet)
+
             #article-content blockquote {
               border-left: 4px solid rgba(59, 130, 246, 0.35);
               padding-left: 14px;
@@ -1955,8 +2129,11 @@ final class WebReaderViewModel: ObservableObject {
               let mathRendered = false;
               function renderMath() {
                 \(WebReaderMathRendering.latexPreprocessorFunctionJavaScript)
+                \(WebReaderMathRendering.nativeEquationLabelFunctionJavaScript)
                 if (mathRendered) return;
-                if (typeof renderMathInElement !== 'function') return;
+                // KaTeX is inlined in the page head: missing now means missing
+                // for good, and every equation stays native MathML.
+                const katexLoaded = typeof renderMathInElement === 'function';
                 try {
                   // Pass 1: keep valid MathML as the semantic source of truth. The
                   // historical MathML-to-LaTeX fallback is lossy for operators,
@@ -1972,7 +2149,7 @@ final class WebReaderViewModel: ObservableObject {
                   // land inside a <math> element; replaceWith would silently
                   // drop it. Leaving such math as native MathML (colorless) is
                   // the lesser harm vs. destroying user annotations.
-                  if (typeof katex !== 'undefined' && typeof katex.render === 'function') {
+                  if (katexLoaded && typeof katex !== 'undefined' && typeof katex.render === 'function') {
                     const mathNodes = article.querySelectorAll('math[data-latex]');
                     for (let i = 0; i < mathNodes.length; i++) {
                       const mathEl = mathNodes[i];
@@ -1984,6 +2161,9 @@ final class WebReaderViewModel: ObservableObject {
                       \(WebReaderMathRendering.dataLatexRenderAttemptJavaScript)
                     }
                   }
+                  // Equation numbers in math that stayed native MathML move to
+                  // the margin. After pass 1, which reads <mlabeledtr> rows.
+                  rubienBalanceEquationLabels(rubienPlaceNativeEquationLabels(article));
                   // Pass 2: legacy delimited-text path for clips whose source HTML
                   // contained `$..$` / `\\(..\\)` / etc. without going through Defuddle's
                   // LaTeX→MathML conversion. `ignoredClasses: ['katex']` is critical:
@@ -1995,15 +2175,17 @@ final class WebReaderViewModel: ObservableObject {
                   // JavaScript reduces them to the single backslash KaTeX matches.
                   // It also restores KaTeX's display-environment defaults, which a
                   // custom delimiters array would otherwise replace.
-                  renderMathInElement(article, {
-                    delimiters: [
-                      \(WebReaderMathRendering.autoRenderDelimiterEntriesJavaScript)
-                    ],
-                    throwOnError: false,
-                    preProcess: rubienPrepareLatexForRendering,
-                    ignoredTags: [\(WebReaderMathRendering.autoRenderIgnoredTagEntriesJavaScript)],
-                    ignoredClasses: ['katex']
-                  });
+                  if (katexLoaded) {
+                    renderMathInElement(article, {
+                      delimiters: [
+                        \(WebReaderMathRendering.autoRenderDelimiterEntriesJavaScript)
+                      ],
+                      throwOnError: false,
+                      preProcess: rubienPrepareLatexForRendering,
+                      ignoredTags: [\(WebReaderMathRendering.autoRenderIgnoredTagEntriesJavaScript)],
+                      ignoredClasses: ['katex']
+                    });
+                  }
                   mathRendered = true;
                 } catch (_) {}
               }
@@ -2016,23 +2198,38 @@ final class WebReaderViewModel: ObservableObject {
                 const snapshot = article.innerHTML;
                 try {
                   unwrapAnnotations();
+                  let unlocated = [];
                   (annotations || []).forEach((annotation) => {
                     const range = locateRange(annotation);
                     if (range) {
                       wrapRange(range, annotation);
-                    } else if (annotation.anchorText) {
-                      diagnoseLocateFailure(annotation);
+                    } else {
+                      unlocated.push(annotation);
                     }
                   });
-                  if (activeId !== null) {
-                    setActive(activeId);
-                  }
                   // Render math AFTER annotation wrapping. The first effective
                   // call (post-didFinish) sees raw LaTeX text so legacy anchors
                   // whose anchorText contains LaTeX source still locate. KaTeX's
                   // auto-render is idempotent (skips already-rendered .katex
                   // nodes), so re-calling on subsequent annotation updates is safe.
+                  const firstMathRender = !mathRendered;
                   renderMath();
+                  // That first render changes the text inside equations (KaTeX
+                  // output, native equation numbers moved after the equation),
+                  // so anchors saved against the rendered page only match now.
+                  if (firstMathRender && mathRendered) {
+                    unlocated = unlocated.filter((annotation) => {
+                      const range = locateRange(annotation);
+                      if (range) wrapRange(range, annotation);
+                      return !range;
+                    });
+                  }
+                  unlocated.forEach((annotation) => {
+                    if (annotation.anchorText) diagnoseLocateFailure(annotation);
+                  });
+                  if (activeId !== null) {
+                    setActive(activeId);
+                  }
                 } catch (err) {
                   article.innerHTML = snapshot;
                   send('RubienClipperDebug', {

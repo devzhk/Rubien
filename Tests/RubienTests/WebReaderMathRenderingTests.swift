@@ -328,6 +328,113 @@ final class WebReaderMathRenderingTests: XCTestCase {
         XCTAssertEqual(rendered, [Rendered(tags: "(6)", autoNumbers: 0), Rendered(tags: "(21)(23)", autoNumbers: 0)])
     }
 
+    func testNativeEquationLabelsMoveToTheMarginOfDisplayMath() throws {
+        let results = try evaluateJSONArray(of: String.self, #"""
+        (function () {
+          function place(math) {
+            const placed = rubienPlaceNativeEquationLabels(el('div', {}, [math])).length;
+            return placed + ' ' + serialize(math.firstElementChild);
+          }
+          return [
+            // MathJax's assistive MathML, as Readability clips keep it: the
+            // number is the first cell, in front of the equation.
+            place(el('math', { display: 'block' }, [
+              el('mtable', { displaystyle: 'true' }, [
+                el('mlabeledtr', { id: 'mjx-eqn-1' }, [
+                  el('mtd', {}, [el('mtext', {}, ['(1)'])]), ' ',
+                  el('mtd', {}, [el('mi', {}, ['a'])])
+                ])
+              ])
+            ])),
+            // Unnumbered rows keep their columns lined up with numbered ones.
+            place(el('math', { display: 'block' }, [
+              el('mtable', {}, [
+                el('mlabeledtr', {}, [el('mtd', {}, [el('mtext', {}, ['(3)'])]), el('mtd', {}, ['L']), el('mtd', {}, ['=A'])]),
+                el('mtr', {}, [el('mtd', {}), el('mtd', {}, ['=B'])])
+              ])
+            ])),
+            // Numbers the page put on the left stay on the left.
+            place(el('math', { display: 'block' }, [
+              el('mtable', { side: 'left' }, [
+                el('mlabeledtr', {}, [el('mtd', {}, [el('mtext', {}, ['(2)'])]), el('mtd', {}, ['x'])])
+              ])
+            ])),
+            place(el('math', { display: 'block' }, [
+              el('mtable', { side: 'leftoverlap' }, [
+                el('mlabeledtr', {}, [el('mtd', {}, [el('mtext', {}, ['(8)'])]), el('mtd', {}, ['z'])])
+              ])
+            ])),
+            // Defuddle's flattened one-row form becomes a table again.
+            place(el('math', { display: 'block' }, [
+              el('mrow', {}, [el('mi', {}, ['x']), el('mspace', { width: '2em' }), el('mtext', {}, ['(6)'])])
+            ])),
+            place(el('math', { display: 'block' }, [
+              el('semantics', {}, [
+                el('mrow', {}, [el('mi', {}, ['y']), el('mspace', { width: '2em' }), el('mtext', {}, ['(7)'])]),
+                el('annotation', {}, ['y'])
+              ])
+            ]))
+          ];
+        })()
+        """#, prelude: Self.fakeMathMLDocument + WebReaderMathRendering.nativeEquationLabelFunctionJavaScript)
+
+        XCTAssertEqual(results, [
+            #"1 mtable[displaystyle=true].numbered(mtr[id=mjx-eqn-1](mtd.pad mtd(mi("a")) mtd.label(mtext("(1)"))))"#,
+            #"1 mtable.numbered(mtr(mtd.pad mtd("L") mtd("=A") mtd.label(mtext("(3)"))) mtr(mtd.pad mtd mtd("=B") mtd.label))"#,
+            #"1 mtable[side=left].numbered(mtr(mtd.label(mtext("(2)")) mtd("x") mtd.pad))"#,
+            #"1 mtable[side=leftoverlap].numbered(mtr(mtd.label(mtext("(8)")) mtd("z") mtd.pad))"#,
+            #"1 mtable[displaystyle=true].numbered(mtr(mtd.pad mtd(mi("x")) mtd.label(mtext("(6)"))))"#,
+            #"1 semantics(mtable[displaystyle=true].numbered(mtr(mtd.pad mtd(mi("y")) mtd.label(mtext("(7)")))) annotation("y"))"#,
+        ])
+    }
+
+    func testNativeEquationLabelsLeaveOtherMathAlone() throws {
+        let results = try evaluateJSONArray(of: String.self, #"""
+        (function () {
+          function numbered() {
+            return el('mtable', {}, [
+              el('mlabeledtr', {}, [el('mtd', {}, [el('mtext', {}, ['(1)'])]), el('mtd', {}, ['a'])])
+            ]);
+          }
+          function place(root, math) {
+            const before = serialize(math);
+            const placed = rubienPlaceNativeEquationLabels(root).length;
+            return placed + (serialize(math) === before ? ' unchanged' : ' changed');
+          }
+          const inline = el('math', {}, [numbered()]);
+          const katexCopy = el('math', { display: 'block' }, [numbered()]);
+          // `\qquad\text{(for all x)}` flattens like a label but is prose.
+          const trailingText = el('math', { display: 'block' }, [
+            el('mrow', {}, [el('mi', {}, ['x']), el('mspace', { width: '2em' }), el('mtext', {}, ['(for all x)'])])
+          ]);
+          const noLabelCell = el('math', { display: 'block' }, [
+            el('mtable', {}, [el('mlabeledtr', {}, [el('mi', {}, ['(1)']), el('mtd', {}, ['a'])])])
+          ]);
+          // Moving the number would reorder the text a highlight is anchored to.
+          const highlighted = el('math', { display: 'block' }, [
+            el('mtable', {}, [
+              el('mlabeledtr', {}, [
+                el('mtd', {}, [el('mtext', {}, [el('span', { 'data-annotation-id': '7' }, ['(1)'])])]),
+                el('mtd', {}, ['a'])
+              ])
+            ])
+          ]);
+          const placedOnce = el('math', { display: 'block' }, [numbered()]);
+          rubienPlaceNativeEquationLabels(el('div', {}, [placedOnce]));
+          return [
+            place(el('div', {}, [inline]), inline),
+            place(el('div', {}, [el('span', { class: 'katex' }, [katexCopy])]), katexCopy),
+            place(el('div', {}, [trailingText]), trailingText),
+            place(el('div', {}, [noLabelCell]), noLabelCell),
+            place(el('div', {}, [highlighted]), highlighted),
+            place(el('div', {}, [placedOnce]), placedOnce)
+          ];
+        })()
+        """#, prelude: Self.fakeMathMLDocument + WebReaderMathRendering.nativeEquationLabelFunctionJavaScript)
+
+        XCTAssertEqual(results, Array(repeating: "0 unchanged", count: 6))
+    }
+
     /// Minimal stand-ins for preserved MathML: a table whose rows are numbered
     /// with `<mlabeledtr>` (MathJax's assistive MathML), and the one-row form
     /// Defuddle 0.19+ flattens to `<mrow>…<mspace width="2em"/>(n)</mrow>`.
@@ -364,6 +471,127 @@ final class WebReaderMathRenderingTests: XCTestCase {
         querySelector: function () { return null; },
         querySelectorAll: function () { return []; }
       };
+    }
+    """#
+
+    /// Just enough of a DOM for the native label pass: MathML elements built
+    /// with `el(name, attributes, children)` (strings become text nodes),
+    /// selectors of the form `name`, `name[attr="value"]` and `[attr]`, and
+    /// `serialize` as `name[attr=value].class(children)`, with Rubien's label
+    /// classes shortened to `.pad`, `.label` and `.numbered`.
+    private static let fakeMathMLDocument = #"""
+    const fakeDocument = {
+      createElementNS: function (_, name) { return el(name, {}); }
+    };
+    function detach(node) {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }
+    function matches(node, selector) {
+      const parts = /^(\w*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector);
+      if (!parts) throw new Error('unsupported selector ' + selector);
+      if (parts[1] && node.localName !== parts[1]) return false;
+      if (!parts[2]) return true;
+      const value = node.getAttribute(parts[2]);
+      return parts[3] === undefined ? value !== null : value === parts[3];
+    }
+    function el(name, attributes, children) {
+      const element = {
+        nodeType: 1,
+        localName: name,
+        ownerDocument: fakeDocument,
+        parentNode: null,
+        attributeMap: Object.assign({}, attributes),
+        childNodes: [],
+        getAttribute: function (key) {
+          return Object.prototype.hasOwnProperty.call(this.attributeMap, key) ? this.attributeMap[key] : null;
+        },
+        setAttribute: function (key, value) { this.attributeMap[key] = String(value); },
+        get classList() {
+          const element = this;
+          return {
+            add: function (name) {
+              const names = String(element.getAttribute('class') || '').split(' ').filter(Boolean);
+              if (names.indexOf(name) < 0) names.push(name);
+              element.setAttribute('class', names.join(' '));
+            }
+          };
+        },
+        get attributes() {
+          const map = this.attributeMap;
+          return Object.keys(map).map(function (key) { return { name: key, value: map[key] }; });
+        },
+        get parentElement() { return this.parentNode; },
+        get children() { return this.childNodes.filter(function (node) { return node.nodeType === 1; }); },
+        get firstChild() { return this.childNodes[0] || null; },
+        get firstElementChild() { return this.children[0] || null; },
+        get lastElementChild() { const kids = this.children; return kids[kids.length - 1] || null; },
+        get nextSibling() {
+          const siblings = this.parentNode ? this.parentNode.childNodes : [];
+          const index = siblings.indexOf(this);
+          return index >= 0 && index + 1 < siblings.length ? siblings[index + 1] : null;
+        },
+        get previousElementSibling() {
+          const siblings = this.parentNode ? this.parentNode.children : [];
+          const index = siblings.indexOf(this);
+          return index > 0 ? siblings[index - 1] : null;
+        },
+        get textContent() { return this.childNodes.map(function (node) { return node.textContent; }).join(''); },
+        appendChild: function (node) { return this.insertBefore(node, null); },
+        insertBefore: function (node, reference) {
+          detach(node);
+          const index = reference ? this.childNodes.indexOf(reference) : -1;
+          if (index < 0) this.childNodes.push(node); else this.childNodes.splice(index, 0, node);
+          node.parentNode = this;
+          return node;
+        },
+        removeChild: function (node) {
+          this.childNodes.splice(this.childNodes.indexOf(node), 1);
+          node.parentNode = null;
+          return node;
+        },
+        replaceChild: function (node, old) {
+          this.insertBefore(node, old);
+          return this.removeChild(old);
+        },
+        closest: function (selector) {
+          for (let node = this; node; node = node.parentNode) {
+            const classes = String(node.getAttribute('class') || '').split(' ');
+            if (selector === '.katex' && classes.indexOf('katex') >= 0) return node;
+          }
+          return null;
+        },
+        querySelectorAll: function (selector) {
+          const found = [];
+          (function walk(node) {
+            node.children.forEach(function (child) {
+              if (matches(child, selector)) found.push(child);
+              walk(child);
+            });
+          })(this);
+          return found;
+        },
+        querySelector: function (selector) { return this.querySelectorAll(selector)[0] || null; }
+      };
+      (children || []).forEach(function (child) {
+        element.appendChild(typeof child === 'string' ? { nodeType: 3, textContent: child, parentNode: null } : child);
+      });
+      return element;
+    }
+    const shortClassNames = {
+      'rubien-equation-label-pad': 'pad', 'rubien-equation-label': 'label', 'rubien-numbered-equations': 'numbered'
+    };
+    function serialize(node) {
+      if (node.nodeType === 3) return node.textContent.trim() ? JSON.stringify(node.textContent) : '';
+      const attributes = node.attributes
+        .filter(function (attribute) { return attribute.name !== 'class'; })
+        .sort(function (a, b) { return a.name < b.name ? -1 : 1; })
+        .map(function (attribute) { return '[' + attribute.name + '=' + attribute.value + ']'; })
+        .join('');
+      const classes = String(node.getAttribute('class') || '').split(' ').filter(Boolean)
+        .map(function (name) { return '.' + (shortClassNames[name] || name); })
+        .join('');
+      const children = node.childNodes.map(serialize).filter(Boolean);
+      return node.localName + attributes + classes + (children.length ? '(' + children.join(' ') + ')' : '');
     }
     """#
 
