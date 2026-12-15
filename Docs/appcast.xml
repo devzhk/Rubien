@@ -973,5 +973,21 @@ Breaking — CLI & MCP
                 type="application/octet-stream"
             />
         </item>
+        <item>
+            <title>Rubien 0.9.2</title>
+            <description sparkle:format="plain-text"><![CDATA[• Equation numbers in clipped web pages now sit at the right edge, beside their equation, in clips that keep the page's own math (such as pages saved with the fallback extractor). An equation you had highlighted before this update keeps its number where it was, so the highlight isn't lost.
+• Reader windows have a Library button at the left of the toolbar. It brings the library window back to the front, restores it if minimized, and reopens it if you closed it.
+• Clicking Rubien in the Dock reopens the library window when only readers were open.]]></description>
+            <pubDate>Tue, 15 Dec 2026 05:19:25 +0000</pubDate>
+            <sparkle:version>65</sparkle:version>
+            <sparkle:shortVersionString>0.9.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.4</sparkle:minimumSystemVersion>
+            <enclosure
+                url="https://github.com/devzhk/Rubien/releases/download/v0.9.2/Rubien-0.9.2.dmg"
+                sparkle:edSignature="J6MZCdUVkZ24hWdiy5EukjBc1RL2/vlNut/biVHKgOZuPlFFTtICeVapB5TjRASvIni/BHnJznPoamnGRS8HAQ=="
+                length="19669396"
+                type="application/octet-stream"
+            />
+        </item>
     </channel>
 </rss>
