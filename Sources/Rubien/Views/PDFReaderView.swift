@@ -663,6 +663,8 @@ struct PDFReaderView: View {
         .modifier(ReaderNavigationTitle(title: viewModel.documentTitle, isAttachment: viewModel.attachmentDocument != nil))
         .legacyToolbarBackground(pdfContainerBackground, for: .windowToolbar)
         .toolbar {
+            ReaderLibraryToolbarItem()
+
             ToolbarItemGroup(placement: .automatic) {
                 Button {
                     withAnimation { showOutlineSidebar.toggle() }

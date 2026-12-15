@@ -396,4 +396,19 @@ final class ReaderWindowManager {
             minSize: minSize, desired: RubienPreferences.readerWindowSize, visibleFrame: visibleFrame)
     }
 }
+
+/// The leading toolbar button of the PDF and web readers that brings the
+/// library window back, reopening it if it was closed.
+struct ReaderLibraryToolbarItem: ToolbarContent {
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button {
+                ContentWindowNotificationRouter.shared.showLibraryWindow()
+            } label: {
+                Label(String(localized: "Library", bundle: .module), systemImage: "books.vertical")
+            }
+            .help(String(localized: "Show the library window", bundle: .module))
+        }
+    }
+}
 #endif

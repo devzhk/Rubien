@@ -42,8 +42,10 @@ struct RubienApp: App {
     @State private var addinToast: AddinToastPayload?
     private static let defaultWindowSize = preferredDefaultWindowSize()
 
+    static let libraryWindowID = "library"
+
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: Self.libraryWindowID) {
             // `.environmentObject(…)` is outermost so it's visible to the
             // `.syncStatusBannerFromCoordinator()` modifier wrapping
             // ContentView — not just to ContentView's children. Reordering
@@ -93,6 +95,7 @@ struct RubienApp: App {
                 }
                 .environmentObject(syncCoordinator)
                 .rubienAccent()
+                .background { LibraryWindowOpenerRegistration() }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
@@ -147,6 +150,22 @@ struct RubienApp: App {
         let width = min(visibleFrame.width - 80, max(1280, visibleFrame.width * 0.9))
         let height = min(visibleFrame.height - 80, max(820, visibleFrame.height * 0.9))
         return CGSize(width: width, height: height)
+    }
+}
+
+/// Hands SwiftUI's `openWindow` for the library scene to
+/// `ContentWindowNotificationRouter`, for the readers' Library button, a Dock
+/// click and notifications that need a library window.
+private struct LibraryWindowOpenerRegistration: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Color.clear.onAppear {
+            let openWindow = openWindow
+            ContentWindowNotificationRouter.openLibraryScene = {
+                openWindow(id: RubienApp.libraryWindowID)
+            }
+        }
     }
 }
 
@@ -209,6 +228,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        ContentWindowNotificationRouter.shared.reopenLibraryIfClosed()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         ProviderSetupModel.endSignInsForTermination()
         ReaderWindowManager.shared.closeAll()
@@ -242,13 +265,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 final class ContentWindowNotificationRouter {
     static let shared = ContentWindowNotificationRouter()
 
+    /// SwiftUI's `openWindow` for the library scene, handed over by the
+    /// library window's root view. File ▸ New Window runs a SwiftUI closure,
+    /// not an AppKit action, so code outside SwiftUI has no other way to open
+    /// a library window once every one is closed.
+    static var openLibraryScene: (@MainActor () -> Void)?
+
     private struct PendingNotification {
         let name: Notification.Name
         let userInfo: [AnyHashable: Any]
     }
 
     private var pendingNotifications: [PendingNotification] = []
+    /// Open library windows, minimized ones included; closed ones leave.
     private let contentWindows = NSHashTable<NSWindow>.weakObjects()
+    private var closeObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
     private let activateApplication: @MainActor () -> Void
     private let openContentWindow: @MainActor () -> Void
     private let activateWindow: @MainActor (NSWindow) -> Void
@@ -258,9 +289,10 @@ final class ContentWindowNotificationRouter {
             NSApp.activate(ignoringOtherApps: true)
         },
         openContentWindow: @escaping @MainActor () -> Void = {
-            NSApp.sendAction(Selector(("newWindow:")), to: nil, from: nil)
+            ContentWindowNotificationRouter.openLibraryScene?()
         },
         activateWindow: @escaping @MainActor (NSWindow) -> Void = {
+            if $0.isMiniaturized { $0.deminiaturize(nil) }
             $0.makeKeyAndOrderFront(nil)
         }
     ) {
@@ -291,10 +323,49 @@ final class ContentWindowNotificationRouter {
         }
     }
 
+    /// The reader toolbar's Library button: brings a library window to the
+    /// front, restoring it if it was minimized, and opens a new one if every
+    /// library window was closed.
+    func showLibraryWindow() {
+        activateApplication()
+        let open = contentWindows.allObjects
+        if let window = open.first(where: { $0.isVisible && $0.canBecomeKey }) ?? open.first {
+            activateWindow(window)
+        } else {
+            openContentWindow()
+        }
+    }
+
+    /// For a Dock click. Reader windows are AppKit windows outside the
+    /// SwiftUI scene, so with only readers open AppKit sees visible windows
+    /// and would just raise a reader, leaving no way back to a closed library.
+    /// Returns whether AppKit should still do its usual reopen handling.
+    func reopenLibraryIfClosed() -> Bool {
+        guard contentWindows.allObjects.isEmpty else { return true }
+        showLibraryWindow()
+        return false
+    }
+
     func windowAvailable(_ window: NSWindow) {
+        let id = ObjectIdentifier(window)
+        if closeObservers[id] == nil {
+            closeObservers[id] = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: nil
+            ) { [weak self] note in
+                guard let window = note.object as? NSWindow else { return }
+                MainActor.assumeIsolated { self?.windowWillClose(window) }
+            }
+        }
         contentWindows.add(window)
         guard !pendingNotifications.isEmpty else { return }
         deliverPending(to: window)
+    }
+
+    private func windowWillClose(_ window: NSWindow) {
+        contentWindows.remove(window)
+        if let observer = closeObservers.removeValue(forKey: ObjectIdentifier(window)) {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     private func deliverPending(to window: NSWindow) {

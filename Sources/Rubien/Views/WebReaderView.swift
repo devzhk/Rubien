@@ -2646,6 +2646,8 @@ struct WebReaderView: View {
             noteMarkdownForSelection = ""
         }
         .toolbar {
+            ReaderLibraryToolbarItem()
+
             ToolbarItemGroup(placement: .automatic) {
                 if viewModel.attachmentDocument != nil {
                     Button {
